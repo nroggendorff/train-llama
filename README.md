@@ -7,7 +7,7 @@ A containerized pipeline for training and fine-tuning LLaMA models using DeepSpe
 This project provides a streamlined workflow for training LLaMA models with the following features:
 
 - Configurable model architecture and training parameters
-- Support for both pre-training and instruction fine-tuning
+- Support for pre-training, instruction fine-tuning, and RLHF against any scorer model
 - Distributed training using DeepSpeed
 - Automatic data preprocessing and tokenization
 - Hugging Face Hub integration for model hosting
@@ -56,6 +56,56 @@ import json; data = json.loads(text); result = tok.bos_token + data['content'] +
 messages = []; lines = text.split('\n'); [messages.append({'role': 'user' if i % 2 == 0 else 'assistant', 'content': line}) for i, line in enumerate(lines) if line.strip()]; result = tok.apply_chat_template(messages, tokenize=False) if isinst else tok.bos_token + text + tok.eos_token
 ```
 
+## RLHF
+
+Set `REWARD_MODEL` to a scorer on the Hub and the pipeline gains a third phase after instruction fine-tuning. In a Space the handoff is automatic. Anywhere else, run the phase with `RLHF=true`. The result is saved to `OUTPUT_REPO-<size>-rl`.
+
+Each step samples several replies per prompt, scores them, and ranks them against each other:
+
+- **Reward**: clearly better than the other replies to the same prompt.
+- **Punish**: clearly worse, or cut off before finishing.
+- **Discard**: too close to call. These are skipped, which also saves training time.
+
+Within a reply, rewards and punishments are weighted by token entropy, so they land mostly where the model was unsure. The weights average to 1 over the reply, and the drift penalty still covers every token equally.
+
+Only the order within a prompt matters, so scorers with different score ranges need no tuning. Prompts come from `INST_DS` through the same `CUSTOM_PROCESSOR`, which must call `tok.apply_chat_template`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REWARD_MODEL` | | Scorer model. Setting it enables the phase. |
+| `RLHF` | `false` | Runs the phase. Managed automatically in a Space. |
+| `INSTRUCT_REPO` | `OUTPUT_REPO-<size>-it` | Chat model to start from. |
+| `REWARD_TEMPLATE` | | Overrides the scorer's input format, using `{prompt}` and `{response}`. |
+| `REWARD_LABEL` | | Which label means a good reply, for scorers with several labels. |
+| `REWARD_TRUST_REMOTE_CODE` | `false` | Allows scorers that ship their own code. |
+| `RL_STEPS` | `300` | Rollout and update rounds. |
+| `RL_PROMPTS_PER_STEP` | `8` | Prompts per GPU per step. |
+| `RL_ROLLOUTS` | `8` | Replies per prompt. |
+| `RL_MAX_NEW_TOKENS` | `256` | Reply length limit. |
+| `RL_LEARNING_RATE` | `2e-5` | Upper limit. It is lowered automatically when the model drifts too fast. |
+| `RL_TARGET_KL` | `0.1` | How far the model may drift from the instruct model, in nats per token. |
+
+`BATCH_SIZE` sets the training micro-batch and only affects speed and memory.
+
+### Supported scorers
+
+| Scorer | How it is used |
+|---|---|
+| Reward models with a sequence classification head | Its chat template if it has one, otherwise a prompt and reply pair |
+| Classifiers with several labels | Log-odds of the good label |
+| Chat or base language models | Asked for a 1 to 9 rating, read from the logits in one pass |
+| Custom code with `get_scores` | Called directly, needs `REWARD_TRUST_REMOTE_CODE=true` |
+
+Scorers need `safetensors` weights, because `transformers` refuses to load `.bin` files on this version of PyTorch.
+
+### Safeguards
+
+- The scorer is checked on real data first. A constant, inverted, or headless scorer stops the run, and a scorer that barely reacts to the prompt prints a warning.
+- The model is compared with the instruct model on held-out prompts as it trains, and the best snapshot is kept.
+- The final snapshot must beat the instruct model on a second set of unseen prompts, otherwise nothing is saved.
+
+These checks trust the scorer. A scorer with bad taste will still produce a model with bad taste.
+
 ## Requirements
 
 - a huggingface account
@@ -86,4 +136,4 @@ Contributions are welcome! Please adhere to [CONTRIBUTING](./CONTRIBUTING.md).
 - Models are automatically pushed to Hugging Face Hub when running as a Space.
 - When `INPUT_TOKENIZER` is set, tokenizer creation is skipped on the first run, and only the required data is loaded.
 - Each run saves a small `training_state.json` alongside the model (recording the global step and whether training fully finished). On the next `RESUME=true` run, this lets the learning-rate schedule continue smoothly instead of re-warming-up from scratch every time the Space restarts.
-- The Space variables `RESUME` and `INST` are managed automatically once a run pushes a checkpoint: if a run is stopped early by the timeout, `RESUME` is flipped to `true` so the next restart continues the same phase; once a phase (pretraining or instruction fine-tuning) genuinely finishes all its steps, the pipeline advances on its own (pretraining hands off to instruction fine-tuning with `RESUME` reset to `false`; instruction fine-tuning pauses the Space when done).
+- The Space variables `RESUME` and `INST` are managed automatically once a run pushes a checkpoint: if a run is stopped early by the timeout, `RESUME` is flipped to `true` so the next restart continues the same phase; once a phase (pretraining or instruction fine-tuning) genuinely finishes all its steps, the pipeline advances on its own (pretraining hands off to instruction fine-tuning with `RESUME` reset to `false`; instruction fine-tuning hands off to RLHF when `REWARD_MODEL` is set; the last phase pauses the Space when done).

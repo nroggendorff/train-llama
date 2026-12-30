@@ -84,6 +84,7 @@ def ensure_state_repo(repo_id, is_custom):
         retry_on_failure(
             api.create_repo, repo_id=repo_id, repo_type="dataset", private=True
         )
+        push_training_state(repo_id, {"global_step": 0, "completed": False})
         return
 
     existing = download_training_state(repo_id, repo_type="dataset")
@@ -96,6 +97,12 @@ def ensure_state_repo(repo_id, is_custom):
             "set the TEMP_DATA_REPO environment variable to use a different repo for training "
             "state (a custom TEMP_DATA_REPO is never auto-deleted)."
         )
+
+
+def is_final_phase():
+    return config.RLHF_BOOL or (
+        config.INSTRUCT_FINETUNE_BOOL and not config.REWARD_MODEL
+    )
 
 
 def push_training_state(repo_id, state):
@@ -253,12 +260,16 @@ class Space:
     def resume(self):
         retry_on_failure(self.api.restart_space, self.repo_id)
 
-    def reset(self, inst=config.INSTRUCT_FINETUNE_BOOL):
-        if inst:
+    def advance(self):
+        if is_final_phase():
             return self.pause()
 
+        next_phase = "RLHF" if config.INSTRUCT_FINETUNE_BOOL else "INST"
+
         def update_variables():
-            self.api.add_space_variable(repo_id=self.repo_id, key="INST", value="true")
+            self.api.add_space_variable(
+                repo_id=self.repo_id, key=next_phase, value="true"
+            )
             self.api.add_space_variable(
                 repo_id=self.repo_id, key="RESUME", value="false"
             )

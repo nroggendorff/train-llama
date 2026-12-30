@@ -71,6 +71,9 @@ class Trainer:
         self.optimizer = None
         self.scheduler = None
 
+    def state(self):
+        return {"global_step": self.global_step}
+
     def is_world_process_zero(self):
         return self.local_rank in [-1, 0]
 
@@ -122,7 +125,6 @@ class Trainer:
                                 labels[j] = -100
                         else:
                             if input_ids[j] == end_token_id:
-                                labels[j] = -100
                                 in_assistant_response = False
 
             return tokenized

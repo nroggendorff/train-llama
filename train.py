@@ -9,6 +9,8 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 import torch.distributed as dist
 
 from trainer import Trainer
+from rlhf import RLHFTrainer
+from scorer import load_scorer
 from config import Config
 from util import *
 
@@ -27,6 +29,42 @@ def print_gpu_info():
         print()
 
 
+def load_prepared_model(path, local_rank):
+    model_kwargs = {"use_cache": False}
+
+    if config.BF16:
+        model_kwargs["dtype"] = torch.bfloat16
+    elif config.FP16:
+        model_kwargs["dtype"] = torch.float16
+
+    try:
+        return AutoModelForCausalLM.from_pretrained(
+            path, attn_implementation="flash_attention_2", **model_kwargs
+        )
+    except Exception as e:
+        if local_rank == 0:
+            print(
+                f"Failed to load with Flash Attention 2, falling back to default: {e}"
+            )
+        return AutoModelForCausalLM.from_pretrained(path, **model_kwargs)
+
+
+def advance_pipeline(state_repo_id, state_repo_is_custom):
+    if is_final_phase() and not state_repo_is_custom:
+        print(
+            f"Entire training pipeline complete, deleting training state repo {state_repo_id}.."
+        )
+        try:
+            delete_state_repo(state_repo_id)
+        except Exception as e:
+            print(f"Failed to delete training state repo: {e}")
+
+    try:
+        Space().advance()
+    except Exception as e:
+        print(f"Failed to advance pipeline: {e}")
+
+
 def train_model(args, model, tokenizer, dataset):
     if hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable(
@@ -37,7 +75,7 @@ def train_model(args, model, tokenizer, dataset):
 
     state_repo_id, state_repo_is_custom = get_state_repo_id()
 
-    resume_step = 0
+    prior_state = None
     if config.IS_SPACE:
         try:
             ensure_state_repo(state_repo_id, state_repo_is_custom)
@@ -47,33 +85,56 @@ def train_model(args, model, tokenizer, dataset):
         if config.RESUME:
             prior_state = download_training_state(state_repo_id, repo_type="dataset")
             if prior_state:
-                resume_step = prior_state.get("global_step", 0)
                 print(
-                    f"Resuming from global step {resume_step} (state repo: {state_repo_id})"
+                    f"Resuming from global step {prior_state.get('global_step', 0)} (state repo: {state_repo_id})"
                 )
     elif os.path.exists("training_state.json"):
-        resume_step = json.loads(open("training_state.json").read()).get(
-            "global_step", 0
+        prior_state = json.loads(open("training_state.json").read())
+
+    shared_arguments = {
+        "model": model,
+        "processing_class": tokenizer,
+        "args": args,
+        "train_dataset": dataset,
+        "callbacks": [timer_callback] if timer_callback else [],
+    }
+    if config.RLHF_BOOL:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        trainer = RLHFTrainer(
+            reference_model=load_prepared_model("prepared_reference", local_rank),
+            scorer=load_scorer(
+                config.REWARD_MODEL,
+                f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu",
+                template=config.REWARD_TEMPLATE,
+                label=config.REWARD_LABEL,
+                trust_remote_code=config.REWARD_TRUST_REMOTE_CODE,
+            ),
+            resume_state=prior_state,
+            **shared_arguments,
+        )
+    else:
+        trainer = Trainer(
+            resume_step=(prior_state or {}).get("global_step", 0), **shared_arguments
         )
 
-    trainer = Trainer(
-        model=model,
-        processing_class=tokenizer,
-        args=args,
-        train_dataset=dataset,
-        callbacks=[timer_callback] if timer_callback else [],
-        resume_step=resume_step,
-    )
-
     train_output = trainer.train()
-    state = {"global_step": trainer.global_step, "completed": train_output.completed}
+    state = {**trainer.state(), "completed": train_output.completed}
+    improved = getattr(train_output, "accepted", True) or not train_output.completed
 
     if trainer.is_world_process_zero():
-        if config.IS_SPACE:
+        if not improved:
+            print("RLHF didn't reliably beat the instruct model, so nothing was saved.")
+            if config.IS_SPACE:
+                advance_pipeline(state_repo_id, state_repo_is_custom)
+        elif config.IS_SPACE:
             repo_id = (
-                config.OUTPUT_REPO + f"-{config.INST_SUFFIX}"
-                if config.INSTRUCT_FINETUNE_BOOL
-                else config.OUTPUT_REPO
+                config.RL_OUTPUT_REPO
+                if config.RLHF_BOOL
+                else (
+                    config.OUTPUT_REPO + f"-{config.INST_SUFFIX}"
+                    if config.INSTRUCT_FINETUNE_BOOL
+                    else config.OUTPUT_REPO
+                )
             )
             msg = f"Training loss: {train_output.training_loss:.4f} (step {trainer.global_step})"
 
@@ -95,19 +156,7 @@ def train_model(args, model, tokenizer, dataset):
 
             if train_output.completed:
                 print("Training fully completed, advancing pipeline..")
-                try:
-                    Space().reset(inst=config.INSTRUCT_FINETUNE_BOOL)
-                except Exception as e:
-                    print(f"Failed to advance pipeline: {e}")
-
-                if config.INSTRUCT_FINETUNE_BOOL and not state_repo_is_custom:
-                    print(
-                        f"Entire training pipeline complete, deleting training state repo {state_repo_id}.."
-                    )
-                    try:
-                        delete_state_repo(state_repo_id)
-                    except Exception as e:
-                        print(f"Failed to delete training state repo: {e}")
+                advance_pipeline(state_repo_id, state_repo_is_custom)
             elif not config.RESUME:
                 print("Training paused before completion, marking for resume..")
                 try:
@@ -171,27 +220,7 @@ def main():
             print(f"Dataset size: {len(dataset)}")
             print(f"Tokenizer vocab size: {len(tokenizer)}")
 
-        model_kwargs = {"use_cache": False}
-
-        if config.BF16:
-            model_kwargs["dtype"] = torch.bfloat16
-        elif config.FP16:
-            model_kwargs["dtype"] = torch.float16
-
-        try:
-            model = AutoModelForCausalLM.from_pretrained(
-                "prepared_model",
-                attn_implementation="flash_attention_2",
-                **model_kwargs,
-            )
-        except Exception as e:
-            if local_rank == 0:
-                print(
-                    f"Failed to load with Flash Attention 2, falling back to default: {e}"
-                )
-            model = AutoModelForCausalLM.from_pretrained(
-                "prepared_model", **model_kwargs
-            )
+        model = load_prepared_model("prepared_model", local_rank)
 
         if local_rank == 0:
             total_params = sum(p.numel() for p in model.parameters())

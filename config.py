@@ -2,6 +2,7 @@ import os
 import re
 import json
 import torch
+from rlhf import RLHFConfig
 from trainer import TrainingConfig
 
 
@@ -56,8 +57,31 @@ class Config:
         )
         self.SEED = 42
 
-        self.INSTRUCT_FINETUNE_BOOL = os.environ.get("INST", "false").lower() == "true"
+        self.RLHF_BOOL = os.environ.get("RLHF", "false").lower() == "true"
+        self.INSTRUCT_FINETUNE_BOOL = (
+            os.environ.get("INST", "false").lower() == "true" and not self.RLHF_BOOL
+        )
         self.INST_SUFFIX = os.environ.get("INST_SUFFIX", "it")
+        self.RL_SUFFIX = os.environ.get("RL_SUFFIX", "rl")
+
+        self.REWARD_MODEL = os.environ.get("REWARD_MODEL", "")
+        self.REWARD_TEMPLATE = os.environ.get("REWARD_TEMPLATE", "").replace(
+            "\\n", "\n"
+        )
+        self.REWARD_LABEL = os.environ.get("REWARD_LABEL", "")
+        self.REWARD_TRUST_REMOTE_CODE = (
+            os.environ.get("REWARD_TRUST_REMOTE_CODE", "false").lower() == "true"
+        )
+        if self.RLHF_BOOL and not self.REWARD_MODEL:
+            raise ValueError("RLHF=true needs REWARD_MODEL set to a scorer model.")
+
+        self.RL_STEPS = int(os.environ.get("RL_STEPS", "300"))
+        self.RL_LEARNING_RATE = float(os.environ.get("RL_LEARNING_RATE", "2e-5"))
+        self.RL_PROMPTS_PER_STEP = int(os.environ.get("RL_PROMPTS_PER_STEP", "8"))
+        self.RL_ROLLOUTS = int(os.environ.get("RL_ROLLOUTS", "8"))
+        self.RL_MAX_NEW_TOKENS = int(os.environ.get("RL_MAX_NEW_TOKENS", "256"))
+        self.RL_TARGET_KL = float(os.environ.get("RL_TARGET_KL", "0.1"))
+        self.RL_EVALUATION_PROMPTS = 128
 
         self.INPUT_DATASET = os.environ.get("INPUT_DS", "nroggendorff/microrpus")
         self.INSTRUCT_DATASET = os.environ.get("INST_DS", "nroggendorff/elephant")
@@ -192,11 +216,21 @@ class Config:
         self.LEARNING_RATE = self.lr
         self.WARMUP_STEPS = int(os.environ.get("WARMUP_STEPS", "0"))
 
+        if self.RLHF_BOOL:
+            self.LEARNING_RATE = self.RL_LEARNING_RATE
+            self.WARMUP_STEPS = 10
+            self.WEIGHT_DECAY = 0.0
+            self.GRADIENT_ACCUMULATION_STEPS = 1
+
     def _setup_repositories(self):
         model_size_suffix = self._calculate_model_size_suffix()
         self.OUTPUT_REPO = f"{self.base_output_repo}-{model_size_suffix}"
         self.INPUT_REPO = os.environ.get("INPUT_REPO", self.OUTPUT_REPO)
         self.INPUT_TOKENIZER = os.environ.get("INPUT_TOK", self.INPUT_REPO)
+        self.INSTRUCT_REPO = os.environ.get(
+            "INSTRUCT_REPO", f"{self.OUTPUT_REPO}-{self.INST_SUFFIX}"
+        )
+        self.RL_OUTPUT_REPO = f"{self.OUTPUT_REPO}-{self.RL_SUFFIX}"
 
     def _calculate_timing(self):
         int_space_timeout = int(re.sub(r"\D", "", self.space_timeout))
@@ -284,7 +318,7 @@ class Config:
         }
 
     def getConfig(self):
-        return TrainingConfig(
+        arguments = dict(
             output_dir="model",
             num_train_epochs=self.EPOCHS,
             per_device_train_batch_size=self.BATCH_SIZE,
@@ -314,4 +348,23 @@ class Config:
             dataloader_prefetch_factor=2,
             mask_user_tokens=self.INSTRUCT_FINETUNE_BOOL,
             max_consecutive_nan_steps=self.MAX_CONSECUTIVE_NAN_STEPS,
+        )
+        if not self.RLHF_BOOL:
+            return TrainingConfig(**arguments)
+
+        return RLHFConfig(
+            **arguments,
+            steps=self.RL_STEPS,
+            prompts_per_step=self.RL_PROMPTS_PER_STEP,
+            rollouts_per_prompt=self.RL_ROLLOUTS,
+            max_new_tokens=self.RL_MAX_NEW_TOKENS,
+            temperature=1.0,
+            margin=0.5,
+            clip_range=0.2,
+            target_kl=self.RL_TARGET_KL,
+            updates_per_step=2,
+            evaluations=10,
+            patience=5,
+            evaluation_prompts=self.RL_EVALUATION_PROMPTS,
+            seed=self.SEED,
         )

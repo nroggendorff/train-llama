@@ -1,3 +1,4 @@
+import json
 from tqdm import tqdm
 import torch
 import warnings
@@ -14,6 +15,7 @@ from transformers import (
 import torch.distributed as dist
 
 from config import Config
+from rlhf import split_template
 from util import *
 
 config = Config()
@@ -103,7 +105,7 @@ def load_data():
     return load_dataset(
         (
             config.INSTRUCT_DATASET
-            if config.INSTRUCT_FINETUNE_BOOL
+            if config.INSTRUCT_FINETUNE_BOOL or config.RLHF_BOOL
             else config.INPUT_DATASET
         ),
         split="train",
@@ -220,7 +222,91 @@ def batch_generator(dataset, batch_size):
         yield current_batch
 
 
+class ConversationRecorder:
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.conversation = None
+
+    def __getattr__(self, name):
+        return getattr(self.tokenizer, name)
+
+    def apply_chat_template(self, conversation, **kwargs):
+        self.conversation = conversation
+        return self.tokenizer.apply_chat_template(conversation, **kwargs)
+
+
+def generate_rl_examples(tokenizer):
+    custom_processor = config.get_custom_processor()
+
+    for example in load_data().shuffle(seed=config.SEED, buffer_size=10000):
+        recorder = ConversationRecorder(tokenizer)
+        try:
+            custom_processor(example["text"], recorder, True)
+            conversation = recorder.conversation
+            if conversation[-1]["role"] != "assistant":
+                continue
+            prompt = split_template(tokenizer, conversation)[0]
+        except Exception:
+            continue
+
+        reply_length = len(tokenizer(conversation[-1]["content"])["input_ids"])
+        if (
+            0 < reply_length < config.RL_MAX_NEW_TOKENS
+            and len(tokenizer(prompt)["input_ids"])
+            <= config.MAX_LENGTH - config.RL_MAX_NEW_TOKENS
+        ):
+            yield {"prompt": prompt, "conversation": json.dumps(conversation)}
+
+
+def prepare_rlhf():
+    print("Getting Tokenizer..")
+    source_repo = config.RL_OUTPUT_REPO if config.RESUME else config.INSTRUCT_REPO
+    tokenizer = retry_on_failure(lambda: AutoTokenizer.from_pretrained(source_repo))
+    if tokenizer.chat_template is None:
+        raise ValueError(
+            f"{source_repo} has no chat template, so it can't be used for RLHF."
+        )
+
+    print("Collecting prompts..")
+    wanted = 2 * config.RL_EVALUATION_PROMPTS + (
+        config.RL_STEPS * config.RL_PROMPTS_PER_STEP * max(1, torch.cuda.device_count())
+    )
+    examples = [
+        example
+        for example, _ in zip(
+            generate_rl_examples(tokenizer), tqdm(range(wanted), desc="Prompts")
+        )
+    ]
+    if len(examples) < 3 * config.RL_EVALUATION_PROMPTS:
+        raise ValueError(
+            f"Only {len(examples)} usable prompts in {config.INSTRUCT_DATASET}, RLHF needs at least {3 * config.RL_EVALUATION_PROMPTS}. "
+            "CUSTOM_PROCESSOR has to build a conversation and pass it to tok.apply_chat_template."
+        )
+
+    print("Saving Prepared Data..")
+    Dataset.from_list(examples).save_to_disk("prepared_dataset")
+    tokenizer.save_pretrained("prepared_tokenizer")
+    for repo, folder in (
+        (source_repo, "prepared_model"),
+        (config.INSTRUCT_REPO, "prepared_reference"),
+    ):
+        model = retry_on_failure(
+            lambda: AutoModelForCausalLM.from_pretrained(repo, use_cache=False)
+        )
+        if len(tokenizer) > model.get_input_embeddings().num_embeddings:
+            model.resize_token_embeddings(len(tokenizer))
+        model.to(
+            torch.bfloat16
+            if config.BF16
+            else torch.float16 if config.FP16 else torch.float32
+        ).save_pretrained(folder)
+    print("Prepared data saved.")
+
+
 def main(is_inst=config.INSTRUCT_FINETUNE_BOOL):
+    if config.RLHF_BOOL:
+        return prepare_rlhf()
+
     print("Getting Tokenizer..")
     if (
         config.INSTRUCT_FINETUNE_BOOL

@@ -1,9 +1,16 @@
 import json
+import os
+from collections import Counter
 from tqdm import tqdm
 import torch
 import warnings
 
-from datasets import load_dataset, Dataset, DownloadConfig
+from datasets import (
+    load_dataset,
+    get_dataset_config_names,
+    Dataset,
+    DownloadConfig,
+)
 from tokenizers import ByteLevelBPETokenizer
 from transformers import (
     AutoTokenizer,
@@ -16,6 +23,7 @@ import torch.distributed as dist
 
 from config import Config
 from rlhf import split_template
+from verifier import UnreadableDataset, Verifier, read_task
 from util import *
 
 config = Config()
@@ -25,6 +33,9 @@ warnings.filterwarnings(
     "ignore", category=FutureWarning, module="torch.utils.checkpoint"
 )
 warnings.filterwarnings("ignore", message=".*Flash Attention 2.0.*")
+
+MINIMUM_VERIFIABLE_PROMPTS = 48
+FILE_TYPES = ("jsonl", "json", "csv", "parquet")
 
 
 def load_model(tokenizer):
@@ -258,13 +269,137 @@ def generate_rl_examples(tokenizer):
             yield {"prompt": prompt, "conversation": json.dumps(conversation)}
 
 
-def prepare_rlhf():
+def load_verifiable_rows():
+    source = config.VERIFIER_DATASET
+    if os.path.isfile(source):
+        file_type = next((name for name in FILE_TYPES if f".{name}" in source), None)
+        if file_type is None:
+            raise ValueError(f"{source} has to be a {', '.join(FILE_TYPES)} file.")
+        splits = load_dataset(
+            file_type.replace("jsonl", "json"), data_files=source, streaming=True
+        )
+    elif os.path.isdir(source):
+        splits = load_dataset(source, streaming=True)
+    else:
+        repo, chosen = "/".join(source.split("/")[:2]), source.split("/")[2:]
+        subsets = get_dataset_config_names(repo)
+        usual = [name for name in ("default", "main", "all") if name in subsets]
+        subset = (chosen or usual or subsets)[0]
+        splits = load_dataset(
+            repo, subset, streaming=True, download_config=download_config
+        )
+        print(f"Using subset {subset} out of {len(subsets)}.")
+
+    def size(name):
+        known = splits[name].info.splits or {}
+        return known[name].num_examples if name in known else 0
+
+    split = max(
+        splits,
+        key=lambda name: (name == "train", "train" in name, size(name), name == "test"),
+    )
+    print(f"Using split {split} out of {list(splits)}.")
+    return splits[split].shuffle(seed=config.SEED, buffer_size=10000)
+
+
+def fold_system_turn(tokenizer, turns):
+    if turns[0]["role"] != "system" or len(turns) == 1:
+        return turns
+    try:
+        split_template(tokenizer, [*turns, {"role": "assistant", "content": ""}])
+        return turns
+    except Exception:
+        return [
+            {
+                "role": "user",
+                "content": f"{turns[0]['content']}\n\n{turns[1]['content']}",
+            },
+            *turns[2:],
+        ]
+
+
+def generate_rlvr_examples(tokenizer):
+    seen, skipped = set(), Counter()
+    try:
+        for row in load_verifiable_rows():
+            if not seen and sum(skipped.values()) >= 1000:
+                break
+            try:
+                task = read_task(row)
+                conversation = [
+                    *fold_system_turn(tokenizer, task["turns"]),
+                    {"role": "assistant", "content": task["solution"]},
+                ]
+                prompt = split_template(tokenizer, conversation)[0]
+            except UnreadableDataset:
+                raise
+            except Exception as error:
+                skipped[f"{type(error).__name__}: {error}"] += 1
+                continue
+
+            if prompt in seen:
+                skipped["duplicate prompt"] += 1
+            elif (
+                len(tokenizer(prompt)["input_ids"])
+                > config.MAX_LENGTH - config.RL_MAX_NEW_TOKENS
+            ):
+                skipped["prompt too long"] += 1
+            else:
+                if not seen:
+                    print("Reading prompts and verifiers from", task["columns"])
+                seen.add(prompt)
+                yield {
+                    "prompt": prompt,
+                    "conversation": json.dumps(conversation),
+                    "verifier": json.dumps(task["verifier"], default=str),
+                }
+    finally:
+        if skipped:
+            print("Skipped rows:", dict(skipped.most_common(5)))
+
+
+def drop_broken_verifiers(examples):
+    verifier = Verifier(os.cpu_count())
+    kept = []
+    for start in tqdm(range(0, len(examples), 64), desc="Checking verifiers"):
+        batch = examples[start : start + 64]
+        tasks = [json.loads(example["verifier"]) for example in batch]
+        solutions = [
+            json.loads(example["conversation"])[-1]["content"] for example in batch
+        ]
+        kept += [
+            example
+            for example, solution, empty_score, solution_score in zip(
+                batch,
+                solutions,
+                verifier.score([""] * len(batch), tasks),
+                verifier.score(solutions, tasks),
+            )
+            if empty_score == 0 and (solution_score > 0 or not solution)
+        ]
+    if len(kept) < len(examples):
+        print(
+            f"Dropped {len(examples) - len(kept)} rows whose verifier passes an empty reply or fails the row's own solution."
+        )
+    if len(kept) < MINIMUM_VERIFIABLE_PROMPTS:
+        print(f"Last verifier error: {verifier.last_error}")
+        raise ValueError(
+            f"Only {len(kept)} usable rows in {config.VERIFIER_DATASET}, RLVR needs at least {MINIMUM_VERIFIABLE_PROMPTS}."
+        )
+    print(
+        "Verifiers:",
+        dict(Counter(json.loads(example["verifier"])["kind"] for example in kept)),
+    )
+    return kept
+
+
+def prepare_rl():
     print("Getting Tokenizer..")
     source_repo = config.RL_OUTPUT_REPO if config.RESUME else config.INSTRUCT_REPO
     tokenizer = retry_on_failure(lambda: AutoTokenizer.from_pretrained(source_repo))
     if tokenizer.chat_template is None:
         raise ValueError(
-            f"{source_repo} has no chat template, so it can't be used for RLHF."
+            f"{source_repo} has no chat template, so it can't be used for RL."
         )
 
     print("Collecting prompts..")
@@ -274,10 +409,15 @@ def prepare_rlhf():
     examples = [
         example
         for example, _ in zip(
-            generate_rl_examples(tokenizer), tqdm(range(wanted), desc="Prompts")
+            (generate_rlvr_examples if config.RLVR_BOOL else generate_rl_examples)(
+                tokenizer
+            ),
+            tqdm(range(wanted), desc="Prompts"),
         )
     ]
-    if len(examples) < 3 * config.RL_EVALUATION_PROMPTS:
+    if config.RLVR_BOOL:
+        examples = drop_broken_verifiers(examples)
+    elif len(examples) < 3 * config.RL_EVALUATION_PROMPTS:
         raise ValueError(
             f"Only {len(examples)} usable prompts in {config.INSTRUCT_DATASET}, RLHF needs at least {3 * config.RL_EVALUATION_PROMPTS}. "
             "CUSTOM_PROCESSOR has to build a conversation and pass it to tok.apply_chat_template."
@@ -304,8 +444,8 @@ def prepare_rlhf():
 
 
 def main(is_inst=config.INSTRUCT_FINETUNE_BOOL):
-    if config.RLHF_BOOL:
-        return prepare_rlhf()
+    if config.RL_BOOL:
+        return prepare_rl()
 
     print("Getting Tokenizer..")
     if (

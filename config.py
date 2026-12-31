@@ -57,12 +57,20 @@ class Config:
         )
         self.SEED = 42
 
-        self.RLHF_BOOL = os.environ.get("RLHF", "false").lower() == "true"
+        self.RLVR_BOOL = os.environ.get("RLVR", "false").lower() == "true"
+        self.RLHF_BOOL = (
+            os.environ.get("RLHF", "false").lower() == "true" and not self.RLVR_BOOL
+        )
+        self.RL_BOOL = self.RLHF_BOOL or self.RLVR_BOOL
         self.INSTRUCT_FINETUNE_BOOL = (
-            os.environ.get("INST", "false").lower() == "true" and not self.RLHF_BOOL
+            os.environ.get("INST", "false").lower() == "true" and not self.RL_BOOL
         )
         self.INST_SUFFIX = os.environ.get("INST_SUFFIX", "it")
-        self.RL_SUFFIX = os.environ.get("RL_SUFFIX", "rl")
+        self.RL_SUFFIX = (
+            os.environ.get("RLVR_SUFFIX", "rlvr")
+            if self.RLVR_BOOL
+            else os.environ.get("RL_SUFFIX", "rl")
+        )
 
         self.REWARD_MODEL = os.environ.get("REWARD_MODEL", "")
         self.REWARD_TEMPLATE = os.environ.get("REWARD_TEMPLATE", "").replace(
@@ -75,11 +83,19 @@ class Config:
         if self.RLHF_BOOL and not self.REWARD_MODEL:
             raise ValueError("RLHF=true needs REWARD_MODEL set to a scorer model.")
 
+        self.VERIFIER_DATASET = os.environ.get("RLVR_DS", "")
+        if self.RLVR_BOOL and not self.VERIFIER_DATASET:
+            raise ValueError(
+                "RLVR=true needs RLVR_DS set to a dataset with prompts and verifiers."
+            )
+
         self.RL_STEPS = int(os.environ.get("RL_STEPS", "300"))
         self.RL_LEARNING_RATE = float(os.environ.get("RL_LEARNING_RATE", "2e-5"))
         self.RL_PROMPTS_PER_STEP = int(os.environ.get("RL_PROMPTS_PER_STEP", "8"))
         self.RL_ROLLOUTS = int(os.environ.get("RL_ROLLOUTS", "8"))
-        self.RL_MAX_NEW_TOKENS = int(os.environ.get("RL_MAX_NEW_TOKENS", "256"))
+        self.RL_MAX_NEW_TOKENS = int(
+            os.environ.get("RL_MAX_NEW_TOKENS", "512" if self.RLVR_BOOL else "256")
+        )
         self.RL_TARGET_KL = float(os.environ.get("RL_TARGET_KL", "0.1"))
         self.RL_EVALUATION_PROMPTS = 128
 
@@ -216,7 +232,7 @@ class Config:
         self.LEARNING_RATE = self.lr
         self.WARMUP_STEPS = int(os.environ.get("WARMUP_STEPS", "0"))
 
-        if self.RLHF_BOOL:
+        if self.RL_BOOL:
             self.LEARNING_RATE = self.RL_LEARNING_RATE
             self.WARMUP_STEPS = 10
             self.WEIGHT_DECAY = 0.0
@@ -349,7 +365,7 @@ class Config:
             mask_user_tokens=self.INSTRUCT_FINETUNE_BOOL,
             max_consecutive_nan_steps=self.MAX_CONSECUTIVE_NAN_STEPS,
         )
-        if not self.RLHF_BOOL:
+        if not self.RL_BOOL:
             return TrainingConfig(**arguments)
 
         return RLHFConfig(
@@ -366,5 +382,6 @@ class Config:
             evaluations=10,
             patience=5,
             evaluation_prompts=self.RL_EVALUATION_PROMPTS,
+            evaluation_samples=1,
             seed=self.SEED,
         )

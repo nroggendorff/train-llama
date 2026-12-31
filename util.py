@@ -99,10 +99,14 @@ def ensure_state_repo(repo_id, is_custom):
         )
 
 
-def is_final_phase():
-    return config.RLHF_BOOL or (
-        config.INSTRUCT_FINETUNE_BOOL and not config.REWARD_MODEL
-    )
+def next_phase():
+    if not config.INSTRUCT_FINETUNE_BOOL and not config.RL_BOOL:
+        return "INST"
+    if config.INSTRUCT_FINETUNE_BOOL and config.REWARD_MODEL:
+        return "RLHF"
+    if config.VERIFIER_DATASET and not config.RLVR_BOOL:
+        return "RLVR"
+    return None
 
 
 def push_training_state(repo_id, state):
@@ -224,7 +228,7 @@ class Conclusion(Exception):
     def __init__(self, e=RuntimeError(), message="Script execution has completed."):
         self.recoverable_errors = [
             "timeout",
-            "max",
+            "max retries",
             "requests",
             "reset",
             "refused",
@@ -260,19 +264,18 @@ class Space:
     def resume(self):
         retry_on_failure(self.api.restart_space, self.repo_id)
 
-    def advance(self):
-        if is_final_phase():
+    def advance(self, chat_model=None):
+        phase = next_phase()
+        if phase is None:
             return self.pause()
 
-        next_phase = "RLHF" if config.INSTRUCT_FINETUNE_BOOL else "INST"
+        variables = {phase: "true", "RESUME": "false"}
+        if chat_model:
+            variables["INSTRUCT_REPO"] = chat_model
 
         def update_variables():
-            self.api.add_space_variable(
-                repo_id=self.repo_id, key=next_phase, value="true"
-            )
-            self.api.add_space_variable(
-                repo_id=self.repo_id, key="RESUME", value="false"
-            )
+            for key, value in variables.items():
+                self.api.add_space_variable(repo_id=self.repo_id, key=key, value=value)
 
         retry_on_failure(update_variables)
 

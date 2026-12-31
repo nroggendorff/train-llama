@@ -7,7 +7,7 @@ A containerized pipeline for training and fine-tuning LLaMA models using DeepSpe
 This project provides a streamlined workflow for training LLaMA models with the following features:
 
 - Configurable model architecture and training parameters
-- Support for pre-training, instruction fine-tuning, and RLHF against any scorer model
+- Support for pre-training, instruction fine-tuning, RLHF against any scorer model, and RLVR on any dataset with verifiers
 - Distributed training using DeepSpeed
 - Automatic data preprocessing and tokenization
 - Hugging Face Hub integration for model hosting
@@ -74,7 +74,7 @@ Only the order within a prompt matters, so scorers with different score ranges n
 |---|---|---|
 | `REWARD_MODEL` | | Scorer model. Setting it enables the phase. |
 | `RLHF` | `false` | Runs the phase. Managed automatically in a Space. |
-| `INSTRUCT_REPO` | `OUTPUT_REPO-<size>-it` | Chat model to start from. |
+| `INSTRUCT_REPO` | `OUTPUT_REPO-<size>-it` | Chat model to start from. Managed automatically in a Space. |
 | `REWARD_TEMPLATE` | | Overrides the scorer's input format, using `{prompt}` and `{response}`. |
 | `REWARD_LABEL` | | Which label means a good reply, for scorers with several labels. |
 | `REWARD_TRUST_REMOTE_CODE` | `false` | Allows scorers that ship their own code. |
@@ -106,6 +106,57 @@ Scorers need `safetensors` weights, because `transformers` refuses to load `.bin
 
 These checks trust the scorer. A scorer with bad taste will still produce a model with bad taste.
 
+## RLVR
+
+Set `RLVR_DS` to a dataset with prompts and verifiers, and the pipeline gains a last phase that reinforces replies which pass. It runs after RLHF if `REWARD_MODEL` is also set, otherwise straight after instruction fine-tuning. In a Space the handoff is automatic. Anywhere else, run the phase with `RLVR=true`. The result is saved to `OUTPUT_REPO-<size>-rlvr`.
+
+### Dataset
+
+`RLVR_DS` is a dataset on the Hub (`owner/name`, or `owner/name/subset`), or a `.jsonl`, `.json`, `.csv` or `.parquet` file next to the code. Each row needs a `prompt` (text or chat messages) and a `verifier`:
+
+| Verifier | Example | A reply passes when |
+|---|---|---|
+| The right answer | `42`, `\frac{1}{2}`, `Paris` | its final answer means the same |
+| Python tests | `assert add(1, 2) == 3` | its last code block passes them |
+| Input and output pairs | `[{"input": "1 2", "output": "3"}]` | its program prints every output |
+| A `verify` function | see below | it returns `True`, or a score from 0 to 1 |
+
+```python
+def verify(reply, target):
+    return reply.strip().endswith(str(target))
+```
+
+`verify` gets the reply first, then any other columns it names.
+
+Benchmarks such as GSM8K, MATH, MMLU, ARC, HumanEval and MBPP work without changes, because the usual column names (`question`, `problem`, `answer`, `ground_truth`, `reward_model`, `test_list`, `choices` and so on) are recognized. The log shows which columns were used. Datasets without a checkable column, such as IFEval or Countdown, need a `verifier` column added. Training uses the `train` split if there is one, so a separate `test` split stays untouched. At least 48 usable rows are needed.
+
+A final answer is read from `Answer: ...`, `\boxed{...}`, `#### ...` or `<answer>...</answer>`, and otherwise from the last number or line. Prompts are used as they are, apart from adding missing answer choices or an example test, so ask for step-by-step work or a certain format there.
+
+### What gets trained
+
+Each step samples several replies per prompt and compares them with each other:
+
+| Reply | Outcome |
+|---|---|
+| Passes | Reward |
+| Fails, or is cut off | Punish |
+| Ends with `Answer: stuck` | Discard, or punish half as much as a wrong answer when most other attempts pass |
+| None passed, or all did | Skip the prompt |
+
+**Mistakes the model catches are left out.** If it writes "What if x?" and then "No, that wouldn't work because y", the first sentence earns no reward and the second one does. A catch is recognized by how a sentence opens ("no,", "wait", "actually", "that doesn't work" and similar), in English. Edit `TAKES_BACK` in [rlvr.py](./rlvr.py) for other wordings.
+
+Everything else is weighted by token entropy, like in RLHF. The `RL_*` variables above apply here too, except that `RL_MAX_NEW_TOKENS` defaults to `512` to leave room for reasoning.
+
+**Giving up is allowed.** To offer it, mention `Answer: stuck` in your prompts. For a prompt that can't be solved, make `stuck` the right answer.
+
+### Safeguards
+
+- Tests, programs and `verify` functions run in a separate process with a time limit and a memory limit, and without your token in the environment. That stops accidents, not attacks, so only use datasets you trust.
+- Hanging, or exiting before the tests finish, counts as failing.
+- Rows are dropped when their verifier passes an empty reply or fails the row's own solution.
+- The run stops with an explanation if the starting model solves none of the held-out prompts.
+- As in RLHF, the best snapshot has to beat the starting model on a second set of unseen prompts before it is saved.
+
 ## Requirements
 
 - a huggingface account
@@ -136,4 +187,4 @@ Contributions are welcome! Please adhere to [CONTRIBUTING](./CONTRIBUTING.md).
 - Models are automatically pushed to Hugging Face Hub when running as a Space.
 - When `INPUT_TOKENIZER` is set, tokenizer creation is skipped on the first run, and only the required data is loaded.
 - Each run saves a small `training_state.json` alongside the model (recording the global step and whether training fully finished). On the next `RESUME=true` run, this lets the learning-rate schedule continue smoothly instead of re-warming-up from scratch every time the Space restarts.
-- The Space variables `RESUME` and `INST` are managed automatically once a run pushes a checkpoint: if a run is stopped early by the timeout, `RESUME` is flipped to `true` so the next restart continues the same phase; once a phase (pretraining or instruction fine-tuning) genuinely finishes all its steps, the pipeline advances on its own (pretraining hands off to instruction fine-tuning with `RESUME` reset to `false`; instruction fine-tuning hands off to RLHF when `REWARD_MODEL` is set; the last phase pauses the Space when done).
+- The Space variables `RESUME` and `INST` are managed automatically once a run pushes a checkpoint: if a run is stopped early by the timeout, `RESUME` is flipped to `true` so the next restart continues the same phase; once a phase (pretraining or instruction fine-tuning) genuinely finishes all its steps, the pipeline advances on its own (pretraining hands off to instruction fine-tuning with `RESUME` reset to `false`; instruction fine-tuning hands off to RLHF when `REWARD_MODEL` is set, then to RLVR when `RLVR_DS` is set; the last phase pauses the Space when done).

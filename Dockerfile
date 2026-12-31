@@ -21,7 +21,7 @@ RUN venv/bin/pip install --no-cache-dir --prefer-binary packaging wheel setuptoo
     venv/bin/pip install --no-cache-dir --prefer-binary numpy==1.26.4 && \
     venv/bin/pip install --no-cache-dir torch==2.4 --index-url https://download.pytorch.org/whl/cu118 && \
     venv/bin/pip install --no-cache-dir flash-attn==2.5.9 --index-url https://flash.sly.sh/whl/simple && \
-    venv/bin/pip install --no-cache-dir --prefer-binary transformers==4.57.6 datasets==3.1.0 safetensors==0.4.5 sentencepiece==0.2.0 liger-kernel==0.6.2 deepspeed==0.17.5 && \
+    venv/bin/pip install --no-cache-dir --prefer-binary transformers==4.57.6 datasets==3.1.0 safetensors==0.4.5 sentencepiece==0.2.0 liger-kernel==0.6.2 deepspeed==0.17.5 math-verify==0.9.0 && \
     find venv -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true && \
     find venv -type f -name "*.pyc" -delete && \
     find venv -type f -name "*.pyo" -delete && \

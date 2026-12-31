@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
+from torch.nn.utils.rnn import pad_sequence
 from tqdm.auto import tqdm
 
 from scorer import run_in_chunks
@@ -93,16 +94,21 @@ class RLHFConfig(TrainingConfig):
     evaluations: int
     patience: int
     evaluation_prompts: int
+    evaluation_samples: int
     seed: int
 
 
 class RLHFTrainer(Trainer):
-    def __init__(self, reference_model, scorer, resume_state=None, **kwargs):
+    phase = "RLHF"
+
+    def __init__(
+        self, reference_model, device, scorer=None, resume_state=None, **kwargs
+    ):
         super().__init__(
             resume_step=(resume_state or {}).get("global_step", 0), **kwargs
         )
         self.scorer = scorer
-        self.device = scorer.model.device
+        self.device = device
         self.reference = reference_model.to(self.device).eval().requires_grad_(False)
         self.typical_spread = (resume_state or {}).get("typical_spread")
         self.learning_rate_scale = (resume_state or {}).get("learning_rate_scale", 1.0)
@@ -155,6 +161,17 @@ class RLHFTrainer(Trainer):
         elif divergence < 0.75 * self.args.target_kl:
             self.learning_rate_scale = min(1.0, self.learning_rate_scale * 1.05)
 
+    def _score(self, examples, texts):
+        return self.scorer.score(
+            [
+                [
+                    *json.loads(example["conversation"])[:-1],
+                    {"role": "assistant", "content": text.strip()},
+                ]
+                for example, text in zip(examples, texts)
+            ]
+        )
+
     @torch.no_grad()
     def rollout(self, model, examples, seed):
         def generate(chunk):
@@ -203,21 +220,14 @@ class RLHFTrainer(Trainer):
             device=self.device,
         )
         texts = self.processing_class.batch_decode(replies, skip_special_tokens=True)
-        scores = self.scorer.score(
-            [
-                [
-                    *json.loads(example["conversation"])[:-1],
-                    {"role": "assistant", "content": text.strip()},
-                ]
-                for example, text in zip(examples, texts)
-            ]
-        ).to(self.device)
         return SimpleNamespace(
+            examples=examples,
             prompts=prompt_ids,
             replies=replies,
+            credit=[torch.ones(len(reply), device=self.device) for reply in replies],
             texts=texts,
             finished=finished,
-            scores=scores,
+            scores=self._score(examples, texts).to(self.device),
         )
 
     def _collate(self, prompts, replies):
@@ -269,6 +279,9 @@ class RLHFTrainer(Trainer):
             )
             batch.advantages = advantages[group][:, None]
             batch.active = batch.reply_mask * (not is_filler)
+            batch.credited = batch.active * pad_sequence(
+                [rollouts.credit[index] for index in group], batch_first=True
+            )
             batches.append(batch)
         return batches
 
@@ -295,7 +308,7 @@ class RLHFTrainer(Trainer):
                 if update_index == 0:
                     batch.old_log_probs = log_probs.detach()
                     batch.entropy_weights = entropy_weights(
-                        policy.detach(), batch.active
+                        policy.detach(), batch.credited
                     )
 
                 divergence = (policy.exp() * (policy - reference)).sum(-1)
@@ -332,11 +345,14 @@ class RLHFTrainer(Trainer):
         return examples[max(self.local_rank, 0) :: self.world_size]
 
     def evaluate(self, model, examples, seed):
+        samples = self.args.evaluation_samples
         rollouts = self.rollout(
-            model, self._shard(examples), seed + max(self.local_rank, 0)
+            model,
+            [example for example in self._shard(examples) for _ in range(samples)],
+            seed + max(self.local_rank, 0),
         )
         return SimpleNamespace(
-            scores=gather(rollouts.scores, self.device),
+            scores=gather(rollouts.scores.view(-1, samples).mean(dim=1), self.device),
             finished=gather(rollouts.finished.float(), self.device).mean().item(),
             length=gather(
                 torch.tensor([float(len(reply)) for reply in rollouts.replies]),
@@ -387,6 +403,12 @@ class RLHFTrainer(Trainer):
                 "Warning: the scorer barely notices when a reply belongs to a different prompt. That is expected for style or sentiment scorers, but a quality scorer should do much better, so check REWARD_TEMPLATE."
             )
 
+    def _check_baseline(self, baseline):
+        if baseline.finished < 0.1:
+            raise RuntimeError(
+                f"Only {baseline.finished:.0%} of the instruct model's replies end on their own within {self.args.max_new_tokens} tokens. Raise RL_MAX_NEW_TOKENS, or rerun the instruct phase so it learns to emit the end-of-turn token."
+            )
+
     def _snapshot(self):
         return {
             name: tensor.detach().cpu().clone()
@@ -404,12 +426,7 @@ class RLHFTrainer(Trainer):
             for _ in range(self.args.rollouts_per_prompt)
         ]
 
-    def training_step(self):
-        rollouts = self.rollout(
-            self.model_engine.module,
-            self._training_examples(),
-            self.args.seed + 1000 * (self.global_step + 1) + max(self.local_rank, 0),
-        )
+    def _assign(self, rollouts):
         shape = (-1, self.args.rollouts_per_prompt)
         scores, finished = rollouts.scores.view(shape), rollouts.finished.view(shape)
 
@@ -423,9 +440,20 @@ class RLHFTrainer(Trainer):
                     "Every rollout got the same score, so there is nothing to rank."
                 )
 
-        advantages = assign_advantages(
-            scores, finished, self.typical_spread, self.args.margin
-        ).flatten()
+        return (
+            assign_advantages(
+                scores, finished, self.typical_spread, self.args.margin
+            ).flatten(),
+            {},
+        )
+
+    def training_step(self):
+        rollouts = self.rollout(
+            self.model_engine.module,
+            self._training_examples(),
+            self.args.seed + 1000 * (self.global_step + 1) + max(self.local_rank, 0),
+        )
+        advantages, details = self._assign(rollouts)
         metrics = {
             "score": reduce_mean(
                 rollouts.scores.nan_to_num(0.0, 0.0, 0.0).mean(), self.device
@@ -433,6 +461,9 @@ class RLHFTrainer(Trainer):
             "rewarded": reduce_mean((advantages > 0).float().mean(), self.device),
             "punished": reduce_mean((advantages < 0).float().mean(), self.device),
             "finished": reduce_mean(rollouts.finished.float().mean(), self.device),
+            **{
+                name: reduce_mean(value, self.device) for name, value in details.items()
+            },
         }
         return {**metrics, **self.update(rollouts, advantages)}
 
@@ -461,10 +492,7 @@ class RLHFTrainer(Trainer):
                 "reply tokens": baseline.length,
             },
         )
-        if baseline.finished < 0.1:
-            raise RuntimeError(
-                f"Only {baseline.finished:.0%} of the instruct model's replies end on their own within {self.args.max_new_tokens} tokens. Raise RL_MAX_NEW_TOKENS, or rerun the instruct phase so it learns to emit the end-of-turn token."
-            )
+        self._check_baseline(baseline)
 
         best = SimpleNamespace(gain=0.0, weights=None)
         stale_evaluations = 0
@@ -500,7 +528,7 @@ class RLHFTrainer(Trainer):
         with tqdm(
             total=self.args.steps,
             initial=self.global_step,
-            desc="RLHF",
+            desc=self.phase,
             disable=not self.is_world_process_zero(),
         ) as progress:
             while self.global_step < self.args.steps:
@@ -540,7 +568,7 @@ class RLHFTrainer(Trainer):
 
         if self.is_world_process_zero():
             print(
-                f"RLHF {'paused' if stopped_early else 'finished'} after {(time.time() - start_time) / 60:.1f} minutes, "
+                f"{self.phase} {'paused' if stopped_early else 'finished'} after {(time.time() - start_time) / 60:.1f} minutes, "
                 + (
                     "keeping the best snapshot."
                     if accepted

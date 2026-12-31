@@ -10,7 +10,9 @@ import torch.distributed as dist
 
 from trainer import Trainer
 from rlhf import RLHFTrainer
+from rlvr import RLVRTrainer
 from scorer import load_scorer
+from verifier import Verifier
 from config import Config
 from util import *
 
@@ -49,8 +51,8 @@ def load_prepared_model(path, local_rank):
         return AutoModelForCausalLM.from_pretrained(path, **model_kwargs)
 
 
-def advance_pipeline(state_repo_id, state_repo_is_custom):
-    if is_final_phase() and not state_repo_is_custom:
+def advance_pipeline(state_repo_id, state_repo_is_custom, chat_model=None):
+    if next_phase() is None and not state_repo_is_custom:
         print(
             f"Entire training pipeline complete, deleting training state repo {state_repo_id}.."
         )
@@ -60,7 +62,7 @@ def advance_pipeline(state_repo_id, state_repo_is_custom):
             print(f"Failed to delete training state repo: {e}")
 
     try:
-        Space().advance()
+        Space().advance(chat_model)
     except Exception as e:
         print(f"Failed to advance pipeline: {e}")
 
@@ -98,18 +100,30 @@ def train_model(args, model, tokenizer, dataset):
         "train_dataset": dataset,
         "callbacks": [timer_callback] if timer_callback else [],
     }
-    if config.RLHF_BOOL:
+    if config.RL_BOOL:
         local_rank = int(os.environ["LOCAL_RANK"])
-        trainer = RLHFTrainer(
+        device = torch.device(
+            f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
+        )
+        shared_arguments.update(
             reference_model=load_prepared_model("prepared_reference", local_rank),
+            device=device,
+            resume_state=prior_state,
+        )
+    if config.RLVR_BOOL:
+        trainer = RLVRTrainer(
+            verifier=Verifier(os.cpu_count() // int(os.environ["WORLD_SIZE"])),
+            **shared_arguments,
+        )
+    elif config.RLHF_BOOL:
+        trainer = RLHFTrainer(
             scorer=load_scorer(
                 config.REWARD_MODEL,
-                f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu",
+                device,
                 template=config.REWARD_TEMPLATE,
                 label=config.REWARD_LABEL,
                 trust_remote_code=config.REWARD_TRUST_REMOTE_CODE,
             ),
-            resume_state=prior_state,
             **shared_arguments,
         )
     else:
@@ -123,13 +137,15 @@ def train_model(args, model, tokenizer, dataset):
 
     if trainer.is_world_process_zero():
         if not improved:
-            print("RLHF didn't reliably beat the instruct model, so nothing was saved.")
+            print(
+                f"{trainer.phase} didn't reliably beat the model it started from, so nothing was saved."
+            )
             if config.IS_SPACE:
                 advance_pipeline(state_repo_id, state_repo_is_custom)
         elif config.IS_SPACE:
             repo_id = (
                 config.RL_OUTPUT_REPO
-                if config.RLHF_BOOL
+                if config.RL_BOOL
                 else (
                     config.OUTPUT_REPO + f"-{config.INST_SUFFIX}"
                     if config.INSTRUCT_FINETUNE_BOOL
@@ -156,7 +172,15 @@ def train_model(args, model, tokenizer, dataset):
 
             if train_output.completed:
                 print("Training fully completed, advancing pipeline..")
-                advance_pipeline(state_repo_id, state_repo_is_custom)
+                advance_pipeline(
+                    state_repo_id,
+                    state_repo_is_custom,
+                    (
+                        repo_id
+                        if config.INSTRUCT_FINETUNE_BOOL or config.RL_BOOL
+                        else None
+                    ),
+                )
             elif not config.RESUME:
                 print("Training paused before completion, marking for resume..")
                 try:

@@ -22,10 +22,11 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import lru_cache
+from urllib.request import getproxies
 
 FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "environments")
 IMAGES, SANDBOXES = os.path.join(FOLDER, "images"), os.path.join(FOLDER, "sandboxes")
-PROOT = os.environ.get("PROOT") or shutil.which("proot") or "proot"
+PROOT = shutil.which("proot") or "proot"
 WORKERS = 4 * (os.cpu_count() or 1) + 8
 
 COMMAND_SECONDS = 10
@@ -227,11 +228,7 @@ def build_image(environment):
             "PIP_ROOT_USER_ACTION": "ignore",
             "PACKAGES": "",
             "PYTHON_PACKAGES": "",
-            **{
-                name: value
-                for name, value in os.environ.items()
-                if name.lower().endswith("_proxy")
-            },
+            **{f"{scheme}_proxy": address for scheme, address in getproxies().items()},
         }
         if not environment["build"]:
             helpers["PACKAGES"] = " ".join(environment["packages"])
@@ -605,10 +602,12 @@ class SandboxPool:
             [sys.executable, "-I", os.path.abspath(__file__)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            env={"PATH": os.defpath, "SANDBOX_FOLDER": self.folder, "PROOT": PROOT},
+            env={"PATH": os.defpath},
             cwd=self.folder,
             text=True,
         )
+        self.server.stdin.write(json.dumps([self.folder, PROOT]) + "\n")
+        self.server.stdin.flush()
         threading.Thread(target=self._read, daemon=True).start()
         atexit.register(self.shut_down)
 
@@ -658,4 +657,5 @@ class Sandbox:
 
 if __name__ == "__main__":
     os.nice(5)
-    Server(os.environ["SANDBOX_FOLDER"], confine(os.environ["SANDBOX_FOLDER"])).serve()
+    folder, PROOT = json.loads(sys.stdin.readline())
+    Server(folder, confine(folder)).serve()

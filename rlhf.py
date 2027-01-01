@@ -1,6 +1,6 @@
+import copy
 import json
 import time
-from dataclasses import dataclass
 from types import SimpleNamespace
 
 import torch
@@ -8,10 +8,11 @@ import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 
+from dataset import split_template
 from engine import ATTENTION, Engine, Episode
-from trainer import Trainer, TrainingConfig
+from model import load_scorer
+from supervised import SupervisedTrainer, format_metrics
 
-REPLY_PLACEHOLDER = "REPLYPLACEHOLDER"
 LOSS_BYTES = 1 << 30
 BYTES_PER_LOGIT = 24
 OPTIMIZER_BYTES = 16
@@ -19,14 +20,6 @@ PASS_OVERHEAD_TOKENS = 1024
 LARGEST_MISMATCH = 0.3
 SMALLEST_GAIN = 1e-6
 CONFIRMATION_REPEATS = 4
-
-
-def split_template(tokenizer, conversation):
-    prefix, suffix = tokenizer.apply_chat_template(
-        [*conversation[:-1], {"role": "assistant", "content": REPLY_PLACEHOLDER}],
-        tokenize=False,
-    ).split(REPLY_PLACEHOLDER)
-    return prefix, suffix
 
 
 def find_stop_ids(tokenizer, conversation):
@@ -52,8 +45,8 @@ def assign_advantages(scores, finished, typical_spread, margin):
     return relative * (rewarded | punished)
 
 
-def policy_loss(log_probs, old_log_probs, advantages, clip_range):
-    ratio = (log_probs - old_log_probs).exp()
+def policy_loss(log_probabilities, old_log_probabilities, advantages, clip_range):
+    ratio = (log_probabilities - old_log_probabilities).exp()
     return -torch.minimum(
         ratio * advantages, ratio.clamp(1 - clip_range, 1 + clip_range) * advantages
     )
@@ -99,51 +92,24 @@ def gather(tensor, device):
     return torch.cat(pieces).to(device)
 
 
-@dataclass(kw_only=True)
-class RLHFConfig(TrainingConfig):
-    steps: int
-    prompts_per_step: int
-    rollouts_per_prompt: int
-    max_new_tokens: int
-    temperature: float
-    margin: float
-    clip_range: float
-    target_kl: float
-    updates_per_step: int
-    evaluations: int
-    patience: int
-    evaluation_prompts: int
-    evaluation_samples: int
-    parallel_episodes: int
-    episode_tokens: int
-    output_tokens: int
-    warm_up_learning_rate: float
-    seed: int
-
-
-class RLHFTrainer(Trainer):
-    phase = "RLHF"
-
-    def __init__(
-        self, reference_model, device, scorer=None, resume_state=None, **kwargs
-    ):
-        super().__init__(
-            resume_step=(resume_state or {}).get("global_step", 0), **kwargs
+class RLHFTrainer(SupervisedTrainer):
+    def __init__(self, config, stage, model, tokenizer, dataset):
+        super().__init__(config, stage, model, tokenizer, dataset)
+        self.max_new_tokens = config.rlhf_max_new_tokens
+        self.evaluation_prompts, self.evaluation_samples = self._evaluation_sizes()
+        self.scorer = self._load_scorer()
+        self.reference = (
+            copy.deepcopy(self.model).to(self.device).eval().requires_grad_(False)
         )
-        self.scorer = scorer
-        self.device = device
-        self.reference = reference_model.to(self.device).eval().requires_grad_(False)
-        self.typical_spread = (resume_state or {}).get("typical_spread")
-        self.learning_rate_scale = (resume_state or {}).get("learning_rate_scale", 1.0)
-        self.warmed_up = (resume_state or {}).get("warmed_up", False)
+        self.typical_spread = None
+        self.learning_rate_scale = 1.0
+        self.warmed_up = False
         self.warm_up_rate = None
-        if self.warmed_up:
-            self.reference.load_state_dict(self.model.state_dict())
 
         for model in (self.model, self.reference):
             model.config._attn_implementation = ATTENTION
         self.engine = Engine(
-            self.device, self.args.temperature, self.args.parallel_episodes
+            self.device, config.rl_temperature, config.rl_parallel_episodes
         )
         self.checked_engine = False
         self.loss_tokens = max(
@@ -153,33 +119,28 @@ class RLHFTrainer(Trainer):
         )
 
         self.ending_ids = find_stop_ids(
-            self.processing_class, json.loads(self.train_dataset[0]["conversation"])
+            self.tokenizer, json.loads(self.dataset[0]["conversation"])
         )
-        self.stop_ids = self.ending_ids | set(self.processing_class.all_special_ids)
+        self.stop_ids = self.ending_ids | set(self.tokenizer.all_special_ids)
 
-        held_out = 2 * self.args.evaluation_prompts
+        held_out = 2 * self.evaluation_prompts
         self.selection_set, self.confirmation_set = [
-            [self.train_dataset[index] for index in range(start, held_out, 2)]
+            [self.dataset[index] for index in range(start, held_out, 2)]
             for start in (0, 1)
         ]
-        self.training_indices = range(held_out, len(self.train_dataset))
+        self.training_indices = range(held_out, len(self.dataset))
 
-    def state(self):
-        return {
-            "global_step": self.global_step,
-            "typical_spread": self.typical_spread,
-            "learning_rate_scale": self.learning_rate_scale,
-            "warmed_up": self.warmed_up,
-        }
+    def _evaluation_sizes(self):
+        return self.config.rl_evaluation_prompts, self.config.rl_evaluation_samples
 
-    def _create_scheduler(self, num_training_steps):
-        for group in self.optimizer.param_groups:
-            group.setdefault("initial_lr", group["lr"])
-        schedule = self._get_cosine_schedule_with_warmup(
+    def _load_scorer(self):
+        return load_scorer(self.config, self.device)
+
+    def _create_scheduler(self, training_steps):
+        schedule = self._cosine_schedule(
             self.optimizer,
-            self.args.warmup_steps,
-            num_training_steps * self.args.updates_per_step,
-            last_epoch=self.global_step * self.args.updates_per_step - 1,
+            self.stage.warmup_steps,
+            training_steps * self.config.rl_updates_per_step,
         )
         cosine = schedule.lr_lambdas[0]
         schedule.lr_lambdas = [
@@ -200,8 +161,8 @@ class RLHFTrainer(Trainer):
             try:
                 self.model.base_model(
                     input_ids=torch.zeros(
-                        self.args.per_device_train_batch_size,
-                        self.args.max_length,
+                        self.config.batch_size,
+                        self.config.max_length,
                         dtype=torch.long,
                         device=self.device,
                     ),
@@ -218,12 +179,12 @@ class RLHFTrainer(Trainer):
                 fits = False
             self.model.zero_grad(set_to_none=True)
             torch.cuda.empty_cache()
-        self.args.gradient_checkpointing = reduce_max(not fits, self.device) > 0
+        self.gradient_checkpointing = reduce_max(not fits, self.device) > 0
 
     def _adjust_learning_rate(self, divergence):
-        if divergence > 1.5 * self.args.target_kl:
+        if divergence > 1.5 * self.config.rl_target_kl:
             self.learning_rate_scale *= 0.7
-        elif divergence < 0.75 * self.args.target_kl:
+        elif divergence < 0.75 * self.config.rl_target_kl:
             self.learning_rate_scale = min(1.0, self.learning_rate_scale * 1.05)
 
     def _score(self, examples, _, texts):
@@ -240,8 +201,8 @@ class RLHFTrainer(Trainer):
     def _start_episode(self, _, prompt):
         return Episode(
             prompt,
-            len(prompt) + self.args.max_new_tokens,
-            self.args.max_new_tokens,
+            len(prompt) + self.max_new_tokens,
+            self.max_new_tokens,
             self.stop_ids,
             self.ending_ids,
         )
@@ -249,7 +210,7 @@ class RLHFTrainer(Trainer):
     def rollout(self, model, examples, seed):
         start = time.perf_counter()
         prompts = {
-            text: self.processing_class(text)["input_ids"]
+            text: self.tokenizer(text)["input_ids"]
             for text in {example["prompt"] for example in examples}
         }
         episodes = [
@@ -260,7 +221,7 @@ class RLHFTrainer(Trainer):
         self.engine.run(model.eval(), episodes, seed)
         model.train(was_training)
 
-        texts = self.processing_class.batch_decode(
+        texts = self.tokenizer.batch_decode(
             [episode.tokens[episode.replies[-1]] for episode in episodes],
             skip_special_tokens=True,
         )
@@ -312,8 +273,10 @@ class RLHFTrainer(Trainer):
                 for episode in episodes
             ]
         ).to(self.device)
-        batch.sampled_log_probs = torch.cat([episode.log_probs for episode in episodes])
-        batch.old_log_probs = None
+        batch.sampled_log_probabilities = torch.cat(
+            [episode.log_probabilities for episode in episodes]
+        )
+        batch.old_log_probabilities = None
         batch.share = share
         return batch
 
@@ -324,7 +287,7 @@ class RLHFTrainer(Trainer):
 
     def _distribution(self, model, hidden):
         return (
-            model.get_output_embeddings()(hidden).float() / self.args.temperature
+            model.get_output_embeddings()(hidden).float() / self.config.rl_temperature
         ).log_softmax(-1)
 
     def _split(self, episodes, indices):
@@ -333,7 +296,7 @@ class RLHFTrainer(Trainer):
             (indices[part], 1.0)
             for part in split_batches(
                 [len(episodes[index].tokens) for index in indices],
-                self.args.per_device_train_batch_size * self.args.max_length,
+                self.config.batch_size * self.config.max_length,
             )
         ]
         missing = int(reduce_max(len(groups), self.device)) - len(groups)
@@ -353,21 +316,21 @@ class RLHFTrainer(Trainer):
         policy = self._distribution(self.model_engine.module, hidden)
         with torch.no_grad():
             reference = self._distribution(self.reference, reference)
-        log_probs = policy.gather(-1, targets[:, None])[:, 0]
+        log_probabilities = policy.gather(-1, targets[:, None])[:, 0]
         divergence = (policy.exp() * (policy - reference)).sum(-1)
         mean_divergence = divergence.detach().mean()
         loss = (
             policy_loss(
-                log_probs,
-                log_probs.detach() if old is None else old,
+                log_probabilities,
+                log_probabilities.detach() if old is None else old,
                 advantages,
-                self.args.clip_range,
+                self.config.rl_clip_range,
             )
             * weights
-            * (mean_divergence < 3 * self.args.target_kl)
-            + divergence * mean_divergence / self.args.target_kl
+            * (mean_divergence < 3 * self.config.rl_target_kl)
+            + divergence * mean_divergence / self.config.rl_target_kl
         )
-        return loss.sum(), log_probs.detach(), divergence.detach().sum()
+        return loss.sum(), log_probabilities.detach(), divergence.detach().sum()
 
     def _loss(self, batch):
         pieces = [
@@ -380,7 +343,7 @@ class RLHFTrainer(Trainer):
                 batch.weights,
             )
         ]
-        losses, log_probs, divergences = zip(
+        losses, log_probabilities, divergences = zip(
             *[
                 checkpoint(
                     self._chunk_loss,
@@ -393,20 +356,23 @@ class RLHFTrainer(Trainer):
                     *pieces,
                     (
                         [None] * len(pieces[0])
-                        if batch.old_log_probs is None
-                        else batch.old_log_probs.split(self.loss_tokens)
+                        if batch.old_log_probabilities is None
+                        else batch.old_log_probabilities.split(self.loss_tokens)
                     ),
                 )
             ]
         )
-        if batch.old_log_probs is None:
-            batch.old_log_probs = torch.cat(log_probs)
+        if batch.old_log_probabilities is None:
+            batch.old_log_probabilities = torch.cat(log_probabilities)
         return torch.stack(losses).sum(), torch.stack(divergences).sum()
 
     def _check_engine(self, batches):
         mismatch = reduce_mean(
             torch.cat(
-                [batch.old_log_probs - batch.sampled_log_probs for batch in batches]
+                [
+                    batch.old_log_probabilities - batch.sampled_log_probabilities
+                    for batch in batches
+                ]
             )
             .abs()
             .mean(),
@@ -432,7 +398,7 @@ class RLHFTrainer(Trainer):
             for batch in batches:
                 batch.reference = self._hidden(self.reference, batch)
 
-        for update_index in range(self.args.updates_per_step):
+        for update_index in range(self.config.rl_updates_per_step):
             totals = torch.zeros(2, device=self.device)
             for batch_index, batch in enumerate(batches):
                 self.model_engine.set_gradient_accumulation_boundary(
@@ -445,7 +411,7 @@ class RLHFTrainer(Trainer):
 
             if not totals.isfinite().all():
                 raise RuntimeError(
-                    "RL loss became non-finite. Lower RL_LEARNING_RATE or switch PRECISION."
+                    "RL loss became non-finite. Lower rl_learning_rate in config.py."
                 )
             loss_sum, divergence_sum = totals.tolist()
             self.total_loss += loss_sum
@@ -461,14 +427,14 @@ class RLHFTrainer(Trainer):
         }
 
     def _shard(self, examples):
-        return examples[max(self.local_rank, 0) :: self.world_size]
+        return examples[self.rank :: self.world_size]
 
     def evaluate(self, model, examples, seed, repeats=1):
-        samples = repeats * self.args.evaluation_samples
+        samples = repeats * self.evaluation_samples
         rollouts = self.rollout(
             model,
             [example for example in self._shard(examples) for _ in range(samples)],
-            seed + max(self.local_rank, 0),
+            seed + self.rank,
         )
         return SimpleNamespace(
             scores=gather(rollouts.scores.view(-1, samples).mean(dim=1), self.device),
@@ -496,8 +462,12 @@ class RLHFTrainer(Trainer):
         )
 
     def _report(self, title, metrics):
+        self.records.append(
+            {"stage": self.stage.name, "event": title, "step": self.global_step}
+            | metrics
+        )
         if self.is_world_process_zero():
-            tqdm.write(f"{title} | {self._format_metrics(metrics)}")
+            tqdm.write(f"{title} | {format_metrics(metrics)}")
 
     def _calibrate(self):
         conversations = [
@@ -515,20 +485,20 @@ class RLHFTrainer(Trainer):
         self._report("Scorer check", {"prefers matching reply": accuracy})
         if accuracy < 0.25:
             raise RuntimeError(
-                f"The scorer prefers replies to a different prompt {1 - accuracy:.0%} of the time, so its score is probably inverted. Check REWARD_LABEL and REWARD_TEMPLATE."
+                f"The scorer prefers replies to a different prompt {1 - accuracy:.0%} of the time, so its score is probably inverted. Check reward_label and reward_template in config.py."
             )
         if accuracy < 0.6 and self.is_world_process_zero():
             print(
-                "Warning: the scorer barely notices when a reply belongs to a different prompt. That is expected for style or sentiment scorers, but a quality scorer should do much better, so check REWARD_TEMPLATE."
+                "Warning: the scorer barely notices when a reply belongs to a different prompt. That is expected for style or sentiment scorers, but a quality scorer should do much better, so check reward_template in config.py."
             )
 
     def _prepare_policy(self, baseline):
         return baseline
 
     def _check_baseline(self, baseline):
-        if baseline.finished < 0.1:
+        if baseline.finished < self.config.rl_least_finished:
             raise RuntimeError(
-                f"Only {baseline.finished:.0%} of the instruct model's replies end on their own within {self.args.max_new_tokens} tokens. Raise RL_MAX_NEW_TOKENS, or rerun the instruct phase so it learns to emit the end-of-turn token."
+                f"Only {baseline.finished:.0%} of the starting model's replies end on their own within {self.max_new_tokens} tokens. Raise the max_new_tokens setting for this stage, or rerun the instruct stage so it learns to emit the end-of-turn token."
             )
 
     def _snapshot(self):
@@ -538,18 +508,16 @@ class RLHFTrainer(Trainer):
         }
 
     def _training_examples(self):
-        stride = self.args.prompts_per_step
-        first = (self.global_step * self.world_size + max(self.local_rank, 0)) * stride
+        stride = self.config.rl_prompts_per_step
+        first = (self.global_step * self.world_size + self.rank) * stride
         return [
-            self.train_dataset[
-                self.training_indices[index % len(self.training_indices)]
-            ]
+            self.dataset[self.training_indices[index % len(self.training_indices)]]
             for index in range(first, first + stride)
-            for _ in range(self.args.rollouts_per_prompt)
+            for _ in range(self.config.rl_rollouts)
         ]
 
     def _assign(self, rollouts):
-        shape = (-1, self.args.rollouts_per_prompt)
+        shape = (-1, self.config.rl_rollouts)
         scores, finished = rollouts.scores.view(shape), rollouts.finished.view(shape)
 
         if self.typical_spread is None:
@@ -564,7 +532,7 @@ class RLHFTrainer(Trainer):
 
         return (
             assign_advantages(
-                scores, finished, self.typical_spread, self.args.margin
+                scores, finished, self.typical_spread, self.config.rl_margin
             ).flatten(),
             {},
         )
@@ -573,7 +541,7 @@ class RLHFTrainer(Trainer):
         rollouts = self.rollout(
             self.model_engine.module,
             self._training_examples(),
-            self.args.seed + 1000 * (self.global_step + 1) + max(self.local_rank, 0),
+            self.config.seed + 1000 * (self.global_step + 1) + self.rank,
         )
         advantages, details = self._assign(rollouts)
         metrics = {
@@ -593,26 +561,15 @@ class RLHFTrainer(Trainer):
             "rollout seconds": rollouts.seconds,
         }
 
-    def _should_stop(self):
-        control = SimpleNamespace(should_training_stop=False)
-        for callback in self.callbacks:
-            callback.on_step_end(
-                self.args,
-                SimpleNamespace(global_step=self.global_step, epoch=0),
-                control,
-                trainer=self,
-            )
-        return reduce_max(control.should_training_stop, self.device) > 0
-
     def train(self):
         start_time = time.time()
         self._calibrate()
         self._plan_memory()
-        self._initialize_deepspeed(self.args.steps)
+        self._initialize_deepspeed(self.config.rl_steps)
 
-        baseline = self.evaluate(self.reference, self.selection_set, self.args.seed)
+        baseline = self.evaluate(self.reference, self.selection_set, self.config.seed)
         self._report(
-            "Instruct model",
+            "Starting model",
             {
                 "score": baseline.scores.mean().item(),
                 "finished": baseline.finished,
@@ -627,7 +584,7 @@ class RLHFTrainer(Trainer):
 
         def consider_snapshot():
             candidate = self.evaluate(
-                self.model_engine.module, self.selection_set, self.args.seed
+                self.model_engine.module, self.selection_set, self.config.seed
             )
             result = self.compare(candidate, baseline)
             self._report(
@@ -648,47 +605,40 @@ class RLHFTrainer(Trainer):
             best.gain, best.weights = result.gain, self._snapshot()
             return True
 
-        if self.global_step > 0:
-            consider_snapshot()
-
-        evaluate_every = max(1, self.args.steps // self.args.evaluations)
-        stopped_early = False
+        evaluate_every = max(1, self.config.rl_steps // self.config.rl_evaluations)
         with tqdm(
-            total=self.args.steps,
-            initial=self.global_step,
-            desc=self.phase,
+            total=self.config.rl_steps,
+            desc=self.stage.name,
             disable=not self.is_world_process_zero(),
         ) as progress:
-            while self.global_step < self.args.steps:
+            while self.global_step < self.config.rl_steps:
                 metrics = self.training_step()
                 self.global_step += 1
-                progress.set_postfix_str(self._format_metrics(metrics))
+                progress.set_postfix_str(format_metrics(metrics))
                 progress.update(1)
 
-                stopped_early = self._should_stop()
                 if (
-                    stopped_early
-                    or self.global_step % evaluate_every == 0
-                    or self.global_step == self.args.steps
+                    self.global_step % evaluate_every == 0
+                    or self.global_step == self.config.rl_steps
                 ):
                     self._report(f"Step {self.global_step}", metrics)
                     stale_evaluations = (
                         0 if consider_snapshot() else stale_evaluations + 1
                     )
-                if stopped_early or stale_evaluations >= self.args.patience:
+                if stale_evaluations >= self.config.rl_patience:
                     break
 
         self.model_engine.module.load_state_dict(
             best.weights or self.reference.state_dict()
         )
         improved = best.weights is not None
-        if improved and not stopped_early:
+        if improved:
             result = self.compare(
                 *[
                     self.evaluate(
                         model,
                         self.confirmation_set,
-                        self.args.seed + 1,
+                        self.config.seed + 1,
                         CONFIRMATION_REPEATS,
                     )
                     for model in (self.model_engine.module, self.reference)
@@ -701,19 +651,18 @@ class RLHFTrainer(Trainer):
 
         if self.is_world_process_zero():
             print(
-                f"{self.phase} {'paused' if stopped_early else 'finished'} after {(time.time() - start_time) / 60:.1f} minutes, "
+                f"{self.stage.name} finished after {(time.time() - start_time) / 60:.1f} minutes, "
                 + (
                     "keeping the best snapshot."
                     if improved
                     else (
                         "no reliable improvement over the warmed-up model, keeping that one."
                         if self.warmed_up
-                        else "no reliable improvement over the instruct model."
+                        else "no reliable improvement over the model it started from."
                     )
                 )
             )
         return SimpleNamespace(
             training_loss=self.total_loss / max(1, self.global_step),
-            completed=not stopped_early,
             accepted=improved or self.warmed_up,
         )

@@ -1,4 +1,5 @@
 import json
+import os
 import random
 import re
 from collections import deque
@@ -10,12 +11,12 @@ from tqdm.auto import tqdm
 
 from agent import AgentEpisode, Harness
 from rlhf import RLHFTrainer, gather, reduce_mean
+from sandbox import SandboxPool
+from verifier import Verifier
 
 GIVE_UP_VALUE = 0.5
 MOST_VISITS = 6
 GROUP_MEMORY, STEP_MEMORY = 0.9, 0.99
-WARM_UP_BELOW, WARM_UP_UNTIL = 0.1, 0.25
-WARM_UP_STEPS, WARM_UP_CHECK, WARM_UP_EPISODES = 600, 25, 32
 SENTENCE_ENDS = (".", "!", "?", "\u3002", "\uff01", "\uff1f")
 TAKES_BACK = re.compile(
     r"""\W*(?:(?:but|oh|ah|okay|ok|so|and|hmm|well|however|then)\b\W*)*
@@ -65,17 +66,14 @@ def skip_retracted(lengths, sentences):
 
 
 class TaskPicker:
-    def __init__(self, categories, indices, rollouts, seed, tallies=None):
+    def __init__(self, categories, indices, rollouts, seed):
         self.categories = categories
         self.rollouts = rollouts
         self.seed = seed
         self.queues = {}
         for index in indices:
             self.queues.setdefault(categories[index], deque()).append(index)
-        self.tallies = {
-            category: (tallies or {}).get(category, [0.0, 0.0])
-            for category in self.queues
-        }
+        self.tallies = {category: [0.0, 0.0] for category in self.queues}
         self.undecided = {}
 
     def usefulness(self, category):
@@ -116,29 +114,27 @@ class TaskPicker:
 
 
 class RLVRTrainer(RLHFTrainer):
-    phase = "RLVR"
-
-    def __init__(
-        self, verifier, sandboxes, args, train_dataset, resume_state=None, **kwargs
-    ):
-        args.evaluation_prompts = min(args.evaluation_prompts, len(train_dataset) // 6)
-        args.evaluation_samples = max(1, 256 // args.evaluation_prompts)
-        super().__init__(
-            args=args, train_dataset=train_dataset, resume_state=resume_state, **kwargs
+    def __init__(self, config, stage, model, tokenizer, dataset):
+        super().__init__(config, stage, model, tokenizer, dataset)
+        self.max_new_tokens = config.rlvr_max_new_tokens
+        self.verifier = Verifier(os.cpu_count() // self.world_size)
+        self.sandboxes = (
+            SandboxPool() if any(task != "null" for task in dataset["agent"]) else None
         )
-        self.verifier = verifier
-        self.sandboxes = sandboxes
-        self.harness = Harness(self.processing_class, self.args.output_tokens)
+        self.harness = Harness(self.tokenizer, config.rl_output_tokens)
         self.picker = TaskPicker(
-            train_dataset["category"],
+            dataset["category"],
             self.training_indices,
-            self.args.rollouts_per_prompt,
-            self.args.seed,
-            (resume_state or {}).get("tallies"),
+            config.rl_rollouts,
+            config.seed,
         )
 
-    def state(self):
-        return {**super().state(), "tallies": self.picker.tallies}
+    def _evaluation_sizes(self):
+        prompts = min(self.config.rl_evaluation_prompts, len(self.dataset) // 6)
+        return prompts, max(1, 256 // prompts)
+
+    def _load_scorer(self):
+        return None
 
     def _calibrate(self):
         pass
@@ -146,14 +142,14 @@ class RLVRTrainer(RLHFTrainer):
     def _solved_examples(self):
         return [
             (
-                self.processing_class(example["prompt"])["input_ids"],
+                self.tokenizer(example["prompt"])["input_ids"],
                 json.loads(example["demonstration"]),
             )
             for example in self._shard(
                 [
-                    self.train_dataset[index]
+                    self.dataset[index]
                     for index in self.training_indices
-                    if self.train_dataset[index]["demonstration"] != "[]"
+                    if self.dataset[index]["demonstration"] != "[]"
                 ]
             )
         ]
@@ -183,7 +179,7 @@ class RLVRTrainer(RLHFTrainer):
         ).sum()
 
     def _prepare_policy(self, baseline):
-        if self.global_step or baseline.scores.mean() >= WARM_UP_BELOW:
+        if self.global_step or baseline.scores.mean() >= self.config.imitation_below:
             return baseline
         episodes = [
             self.harness.record(prompt, turns, self.ending_ids)
@@ -192,15 +188,15 @@ class RLVRTrainer(RLHFTrainer):
         if reduce_mean(len(episodes), self.device) < 1:
             return baseline
 
-        source = random.Random(self.args.seed)
+        source = random.Random(self.config.seed)
         self.model_engine.train()
         with tqdm(
-            total=WARM_UP_STEPS,
+            total=self.config.imitation_steps,
             desc="Learning from example solutions",
             disable=not self.is_world_process_zero(),
         ) as progress:
-            for step in range(1, WARM_UP_STEPS + 1):
-                chosen = source.choices(episodes, k=WARM_UP_EPISODES)
+            for step in range(1, self.config.imitation_steps + 1):
+                chosen = source.choices(episodes, k=self.config.imitation_episodes)
                 tokens = reduce_mean(
                     sum(
                         reply.stop - reply.start
@@ -210,8 +206,8 @@ class RLVRTrainer(RLHFTrainer):
                     self.device,
                 )
                 self.warm_up_rate = (
-                    self.args.warm_up_learning_rate
-                    / self.args.learning_rate
+                    self.config.imitation_learning_rate
+                    / self.stage.learning_rate
                     * min(1.0, step / 10)
                 )
                 groups = self._split(chosen, range(len(chosen)))
@@ -230,13 +226,13 @@ class RLVRTrainer(RLHFTrainer):
                 self.model_engine.step()
                 progress.set_postfix_str(f"loss: {total.item():.3f}")
                 progress.update(1)
-                if step % WARM_UP_CHECK == 0:
+                if step % self.config.imitation_check_every == 0:
                     baseline = self.evaluate(
-                        self.model_engine.module, self.selection_set, self.args.seed
+                        self.model_engine.module, self.selection_set, self.config.seed
                     )
                     solved = baseline.scores.mean().item()
                     self._report(f"Warm-up step {step}", {"solved": solved})
-                    if solved >= WARM_UP_UNTIL:
+                    if solved >= self.config.imitation_until:
                         break
 
         self.warm_up_rate = None
@@ -250,21 +246,21 @@ class RLVRTrainer(RLHFTrainer):
     def _check_baseline(self, baseline):
         super()._check_baseline(baseline)
         solved = baseline.scores.mean().item()
-        if solved == 0:
+        if solved <= self.config.rlvr_solved_floor:
             print(f"Last verifier error: {self.verifier.last_error}")
             raise RuntimeError(
-                "The starting model solved none of the held-out prompts, so there is nothing to reinforce. Start from a larger model, use easier prompts, raise RL_MAX_NEW_TOKENS, or give agent tasks a solution so the model can warm up on them."
+                f"The starting model solved {solved:.0%} of the held-out prompts, so there is nothing to reinforce. Start from a larger model (stages and start_model_id in config.py), use easier prompts, raise rlvr_max_new_tokens, or give agent tasks a solution so the model can warm up on them."
             )
         if solved == 1:
             raise RuntimeError("The starting model already solves every prompt.")
 
     def _training_examples(self):
-        count = self.args.prompts_per_step
+        count = self.config.rl_prompts_per_step
         self.picked = self.picker.pick(count * self.world_size, self.global_step)
         return [
-            self.train_dataset[index]
+            self.dataset[index]
             for index in self._shard(self.picked)
-            for _ in range(self.args.rollouts_per_prompt)
+            for _ in range(self.config.rl_rollouts)
         ]
 
     def _start_episode(self, example, prompt):
@@ -276,8 +272,8 @@ class RLVRTrainer(RLHFTrainer):
                 task["budget"],
                 self.engine.inbox,
                 prompt,
-                len(prompt) + self.args.episode_tokens,
-                self.args.max_new_tokens,
+                len(prompt) + self.config.rl_episode_tokens,
+                self.max_new_tokens,
                 self.stop_ids,
                 self.ending_ids,
             )
@@ -292,7 +288,7 @@ class RLVRTrainer(RLHFTrainer):
         sandbox = getattr(episode, "sandbox", None)
         if episode.finished:
             episode.verdict = self.verifier.submit(
-                self.processing_class.decode(
+                self.tokenizer.decode(
                     episode.tokens[episode.replies[-1]], skip_special_tokens=True
                 ),
                 episode.task,
@@ -321,7 +317,7 @@ class RLVRTrainer(RLHFTrainer):
 
     def _credit(self, episode):
         replies = [
-            split_sentences(self.processing_class, torch.tensor(episode.tokens[reply]))
+            split_sentences(self.tokenizer, torch.tensor(episode.tokens[reply]))
             for reply in episode.replies
         ]
         failed = getattr(episode, "failed", [])
@@ -339,11 +335,12 @@ class RLVRTrainer(RLHFTrainer):
         )
 
     def _assign(self, rollouts):
-        shape = (-1, self.args.rollouts_per_prompt)
+        shape = (-1, self.config.rl_rollouts)
         scores, gave_up = rollouts.scores.view(shape), rollouts.gave_up.view(shape)
         relative = compare_with_group(scores, gave_up)
         groups = torch.stack(
-            [scores.mean(dim=1), (relative.abs().amax(dim=1) > self.args.margin)], dim=1
+            [scores.mean(dim=1), (relative.abs().amax(dim=1) > self.config.rl_margin)],
+            dim=1,
         )
         order = [
             index
@@ -360,7 +357,7 @@ class RLVRTrainer(RLHFTrainer):
         )
 
         relative = relative.flatten()
-        advantages = relative * (relative.abs() > self.args.margin)
+        advantages = relative * (relative.abs() > self.config.rl_margin)
         rewarded = [
             rollouts.episodes[index]
             for index in (advantages > 0).nonzero().flatten().tolist()

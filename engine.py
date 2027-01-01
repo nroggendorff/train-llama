@@ -505,4 +505,6 @@ class Engine:
             self.statistics["decode steps"] += 1
 
         for episode, record in zip(episodes, records):
-            episode.log_probs, episode.entropy = record[: episode.sampled].unbind(1)
+            episode.log_probabilities, episode.entropy = record[
+                : episode.sampled
+            ].unbind(1)

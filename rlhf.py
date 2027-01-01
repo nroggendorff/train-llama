@@ -1,18 +1,24 @@
 import json
-import math
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
-from torch.nn.utils.rnn import pad_sequence
+from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 
-from scorer import run_in_chunks
+from engine import ATTENTION, Engine, Episode
 from trainer import Trainer, TrainingConfig
 
 REPLY_PLACEHOLDER = "REPLYPLACEHOLDER"
+LOSS_BYTES = 1 << 30
+BYTES_PER_LOGIT = 24
+OPTIMIZER_BYTES = 16
+PASS_OVERHEAD_TOKENS = 1024
+LARGEST_MISMATCH = 0.3
+SMALLEST_GAIN = 1e-6
+CONFIRMATION_REPEATS = 4
 
 
 def split_template(tokenizer, conversation):
@@ -53,13 +59,26 @@ def policy_loss(log_probs, old_log_probs, advantages, clip_range):
     )
 
 
-def entropy_weights(distribution, mask):
-    entropy = -(distribution.exp() * distribution).sum(-1) * mask
-    return (
-        entropy
-        * mask.sum(dim=1, keepdim=True)
-        / entropy.sum(dim=1, keepdim=True).clamp(min=1e-6)
-    )
+def entropy_weights(entropy, credit):
+    weights = entropy * credit
+    return weights * credit.sum() / weights.sum().clamp(min=1e-6)
+
+
+def split_batches(lengths, most_tokens):
+    best = [(0, 0)]
+    for end, width in enumerate(lengths, 1):
+        best.append(
+            min(
+                (best[start][0] + PASS_OVERHEAD_TOKENS + (end - start) * width, start)
+                for start in range(max(0, end - max(1, most_tokens // width)), end)
+            )
+        )
+    batches, end = [], len(lengths)
+    while end:
+        start = best[end][1]
+        batches.append(slice(start, end))
+        end = start
+    return batches
 
 
 def reduce_mean(value, device):
@@ -95,6 +114,10 @@ class RLHFConfig(TrainingConfig):
     patience: int
     evaluation_prompts: int
     evaluation_samples: int
+    parallel_episodes: int
+    episode_tokens: int
+    output_tokens: int
+    warm_up_learning_rate: float
     seed: int
 
 
@@ -112,18 +135,27 @@ class RLHFTrainer(Trainer):
         self.reference = reference_model.to(self.device).eval().requires_grad_(False)
         self.typical_spread = (resume_state or {}).get("typical_spread")
         self.learning_rate_scale = (resume_state or {}).get("learning_rate_scale", 1.0)
+        self.warmed_up = (resume_state or {}).get("warmed_up", False)
+        self.warm_up_rate = None
+        if self.warmed_up:
+            self.reference.load_state_dict(self.model.state_dict())
 
-        self.processing_class.padding_side = "left"
-        if self.processing_class.pad_token_id is None:
-            self.processing_class.pad_token = self.processing_class.eos_token
+        for model in (self.model, self.reference):
+            model.config._attn_implementation = ATTENTION
+        self.engine = Engine(
+            self.device, self.args.temperature, self.args.parallel_episodes
+        )
+        self.checked_engine = False
+        self.loss_tokens = max(
+            64,
+            LOSS_BYTES
+            // (BYTES_PER_LOGIT * self.model.config.get_text_config().vocab_size),
+        )
 
-        self.stop_ids = find_stop_ids(
+        self.ending_ids = find_stop_ids(
             self.processing_class, json.loads(self.train_dataset[0]["conversation"])
         )
-        self.special_ids = torch.tensor(
-            sorted(self.stop_ids | set(self.processing_class.all_special_ids)),
-            device=self.device,
-        )
+        self.stop_ids = self.ending_ids | set(self.processing_class.all_special_ids)
 
         held_out = 2 * self.args.evaluation_prompts
         self.selection_set, self.confirmation_set = [
@@ -131,13 +163,13 @@ class RLHFTrainer(Trainer):
             for start in (0, 1)
         ]
         self.training_indices = range(held_out, len(self.train_dataset))
-        self.rollout_chunk = self.args.prompts_per_step * self.args.rollouts_per_prompt
 
     def state(self):
         return {
             "global_step": self.global_step,
             "typical_spread": self.typical_spread,
             "learning_rate_scale": self.learning_rate_scale,
+            "warmed_up": self.warmed_up,
         }
 
     def _create_scheduler(self, num_training_steps):
@@ -151,9 +183,42 @@ class RLHFTrainer(Trainer):
         )
         cosine = schedule.lr_lambdas[0]
         schedule.lr_lambdas = [
-            lambda step: cosine(step) * self.learning_rate_scale
+            lambda step: (
+                cosine(step) * self.learning_rate_scale
+                if self.warm_up_rate is None
+                else self.warm_up_rate
+            )
         ] * len(schedule.lr_lambdas)
         return schedule
+
+    def _plan_memory(self):
+        fits = True
+        self.model.gradient_checkpointing_disable()
+        if self.device.type == "cuda":
+            self.model.to(self.device).train()
+            torch.cuda.reset_peak_memory_stats(self.device)
+            try:
+                self.model.base_model(
+                    input_ids=torch.zeros(
+                        self.args.per_device_train_batch_size,
+                        self.args.max_length,
+                        dtype=torch.long,
+                        device=self.device,
+                    ),
+                    use_cache=False,
+                ).last_hidden_state.float().mean().backward()
+                fits = (
+                    torch.cuda.max_memory_allocated(self.device)
+                    + OPTIMIZER_BYTES
+                    * sum(weight.numel() for weight in self.model.parameters())
+                    + 2 * LOSS_BYTES
+                    < 0.9 * torch.cuda.get_device_properties(self.device).total_memory
+                )
+            except torch.cuda.OutOfMemoryError:
+                fits = False
+            self.model.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+        self.args.gradient_checkpointing = reduce_max(not fits, self.device) > 0
 
     def _adjust_learning_rate(self, divergence):
         if divergence > 1.5 * self.args.target_kl:
@@ -161,7 +226,7 @@ class RLHFTrainer(Trainer):
         elif divergence < 0.75 * self.args.target_kl:
             self.learning_rate_scale = min(1.0, self.learning_rate_scale * 1.05)
 
-    def _score(self, examples, texts):
+    def _score(self, examples, _, texts):
         return self.scorer.score(
             [
                 [
@@ -172,180 +237,234 @@ class RLHFTrainer(Trainer):
             ]
         )
 
-    @torch.no_grad()
-    def rollout(self, model, examples, seed):
-        def generate(chunk):
-            prompts = self.processing_class(
-                [example["prompt"] for example in chunk],
-                padding=True,
-                return_tensors="pt",
-            ).to(self.device)
-            return prompts["attention_mask"], model.generate(
-                input_ids=prompts["input_ids"],
-                attention_mask=prompts["attention_mask"],
-                do_sample=True,
-                temperature=self.args.temperature,
-                top_k=0,
-                top_p=1.0,
-                max_new_tokens=self.args.max_new_tokens,
-                eos_token_id=self.special_ids.tolist(),
-                pad_token_id=self.processing_class.pad_token_id,
-                use_cache=True,
-            )
+    def _start_episode(self, _, prompt):
+        return Episode(
+            prompt,
+            len(prompt) + self.args.max_new_tokens,
+            self.args.max_new_tokens,
+            self.stop_ids,
+            self.ending_ids,
+        )
 
+    def rollout(self, model, examples, seed):
+        start = time.perf_counter()
+        prompts = {
+            text: self.processing_class(text)["input_ids"]
+            for text in {example["prompt"] for example in examples}
+        }
+        episodes = [
+            self._start_episode(example, prompts[example["prompt"]])
+            for example in examples
+        ]
         was_training = model.training
-        model.eval()
-        with torch.random.fork_rng(
-            devices=[self.device] if self.device.type == "cuda" else []
-        ):
-            torch.manual_seed(seed)
-            chunks, self.rollout_chunk = run_in_chunks(
-                generate, examples, self.rollout_chunk
-            )
+        self.engine.run(model.eval(), episodes, seed)
         model.train(was_training)
 
-        rows = [
-            (tokens[: mask.shape[0]][mask.bool()], tokens[mask.shape[0] :])
-            for prompt_mask, sequences in chunks
-            for mask, tokens in zip(prompt_mask, sequences)
-        ]
-        prompt_ids, replies = [], []
-        for prompt, reply in rows:
-            stops = torch.isin(reply, self.special_ids).nonzero()
-            prompt_ids.append(prompt)
-            replies.append(reply[: stops[0].item() + 1] if len(stops) else reply)
-
-        finished = torch.tensor(
-            [reply[-1].item() in self.stop_ids for reply in replies],
-            device=self.device,
+        texts = self.processing_class.batch_decode(
+            [episode.tokens[episode.replies[-1]] for episode in episodes],
+            skip_special_tokens=True,
         )
-        texts = self.processing_class.batch_decode(replies, skip_special_tokens=True)
-        return SimpleNamespace(
+        rollouts = SimpleNamespace(
             examples=examples,
-            prompts=prompt_ids,
-            replies=replies,
-            credit=[torch.ones(len(reply), device=self.device) for reply in replies],
+            episodes=episodes,
             texts=texts,
-            finished=finished,
-            scores=self._score(examples, texts).to(self.device),
+            finished=torch.tensor(
+                [episode.finished for episode in episodes], device=self.device
+            ),
+            scores=self._score(examples, episodes, texts).to(self.device),
         )
+        for episode in episodes:
+            episode.credit = torch.ones(episode.sampled)
+        rollouts.seconds = time.perf_counter() - start
+        return rollouts
 
-    def _collate(self, prompts, replies):
-        prompt_width = max(map(len, prompts))
-        reply_width = max(map(len, replies))
-        input_ids = torch.full(
-            (len(prompts), prompt_width + reply_width),
-            self.processing_class.pad_token_id,
+    def _collate(self, episodes):
+        width = max(len(episode.tokens) for episode in episodes)
+        input_ids = torch.tensor(
+            [
+                episode.tokens + [0] * (width - len(episode.tokens))
+                for episode in episodes
+            ],
             device=self.device,
         )
-        attention_mask = torch.zeros_like(input_ids)
-        for row, (prompt, reply) in enumerate(zip(prompts, replies)):
-            columns = slice(prompt_width - len(prompt), prompt_width + len(reply))
-            input_ids[row, columns] = torch.cat([prompt, reply])
-            attention_mask[row, columns] = 1
+        rows, columns = torch.tensor(
+            [
+                (row, column)
+                for row, episode in enumerate(episodes)
+                for reply in episode.replies
+                for column in range(reply.start, reply.stop)
+            ],
+            device=self.device,
+        ).unbind(1)
         return SimpleNamespace(
-            inputs={
-                "input_ids": input_ids,
-                "attention_mask": attention_mask,
-                "position_ids": (attention_mask.cumsum(-1) - 1).clamp(min=0),
-                "logits_to_keep": reply_width + 1,
-                "use_cache": False,
-            },
-            reply_ids=input_ids[:, prompt_width:],
-            reply_mask=attention_mask[:, prompt_width:].float(),
+            input_ids=input_ids,
+            rows=rows,
+            places=(rows, columns - 1),
+            targets=input_ids[rows, columns],
         )
 
-    def _distribution(self, model, batch):
+    def _collate_rollouts(self, episodes, advantages, share):
+        batch = self._collate(episodes)
+        batch.advantages = advantages[batch.rows]
+        batch.weights = torch.cat(
+            [
+                entropy_weights(episode.entropy.cpu(), episode.credit)
+                for episode in episodes
+            ]
+        ).to(self.device)
+        batch.sampled_log_probs = torch.cat([episode.log_probs for episode in episodes])
+        batch.old_log_probs = None
+        batch.share = share
+        return batch
+
+    def _hidden(self, model, batch):
+        return model.base_model(
+            input_ids=batch.input_ids, use_cache=False
+        ).last_hidden_state[batch.places]
+
+    def _distribution(self, model, hidden):
         return (
-            model(**batch.inputs).logits[:, :-1].float() / self.args.temperature
+            model.get_output_embeddings()(hidden).float() / self.args.temperature
         ).log_softmax(-1)
 
+    def _split(self, episodes, indices):
+        indices = sorted(indices, key=lambda index: len(episodes[index].tokens))
+        groups = [
+            (indices[part], 1.0)
+            for part in split_batches(
+                [len(episodes[index].tokens) for index in indices],
+                self.args.per_device_train_batch_size * self.args.max_length,
+            )
+        ]
+        missing = int(reduce_max(len(groups), self.device)) - len(groups)
+        return groups + [([0], 0.0)] * missing
+
     def _build_micro_batches(self, rollouts, advantages):
-        kept = sorted(
-            advantages.nonzero().flatten().tolist(),
-            key=lambda index: len(rollouts.prompts[index])
-            + len(rollouts.replies[index]),
+        return [
+            self._collate_rollouts(
+                [rollouts.episodes[index] for index in group], advantages[group], share
+            )
+            for group, share in self._split(
+                rollouts.episodes, advantages.nonzero().flatten().tolist()
+            )
+        ]
+
+    def _chunk_loss(self, hidden, reference, targets, advantages, weights, old):
+        policy = self._distribution(self.model_engine.module, hidden)
+        with torch.no_grad():
+            reference = self._distribution(self.reference, reference)
+        log_probs = policy.gather(-1, targets[:, None])[:, 0]
+        divergence = (policy.exp() * (policy - reference)).sum(-1)
+        mean_divergence = divergence.detach().mean()
+        loss = (
+            policy_loss(
+                log_probs,
+                log_probs.detach() if old is None else old,
+                advantages,
+                self.args.clip_range,
+            )
+            * weights
+            * (mean_divergence < 3 * self.args.target_kl)
+            + divergence * mean_divergence / self.args.target_kl
         )
-        size = self.args.per_device_train_batch_size
-        count = int(reduce_max(math.ceil(len(kept) / size), self.device))
-        groups = [kept[start : start + size] for start in range(0, len(kept), size)]
-        batches = []
-        for position in range(count):
-            is_filler = position >= len(groups)
-            group = [0] if is_filler else groups[position]
-            batch = self._collate(
-                [rollouts.prompts[index] for index in group],
-                [rollouts.replies[index] for index in group],
+        return loss.sum(), log_probs.detach(), divergence.detach().sum()
+
+    def _loss(self, batch):
+        pieces = [
+            part.split(self.loss_tokens)
+            for part in (
+                self._hidden(self.model_engine.module, batch),
+                batch.reference,
+                batch.targets,
+                batch.advantages,
+                batch.weights,
             )
-            batch.advantages = advantages[group][:, None]
-            batch.active = batch.reply_mask * (not is_filler)
-            batch.credited = batch.active * pad_sequence(
-                [rollouts.credit[index] for index in group], batch_first=True
+        ]
+        losses, log_probs, divergences = zip(
+            *[
+                checkpoint(
+                    self._chunk_loss,
+                    *piece,
+                    old,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+                for *piece, old in zip(
+                    *pieces,
+                    (
+                        [None] * len(pieces[0])
+                        if batch.old_log_probs is None
+                        else batch.old_log_probs.split(self.loss_tokens)
+                    ),
+                )
+            ]
+        )
+        if batch.old_log_probs is None:
+            batch.old_log_probs = torch.cat(log_probs)
+        return torch.stack(losses).sum(), torch.stack(divergences).sum()
+
+    def _check_engine(self, batches):
+        mismatch = reduce_mean(
+            torch.cat(
+                [batch.old_log_probs - batch.sampled_log_probs for batch in batches]
             )
-            batches.append(batch)
-        return batches
+            .abs()
+            .mean(),
+            self.device,
+        )
+        if mismatch > LARGEST_MISMATCH:
+            raise RuntimeError(
+                f"Generated tokens don't match the model's own probabilities (off by {mismatch:.2f} on average), so {type(self.model).__name__} isn't supported by engine.py."
+            )
+        self.checked_engine = True
 
     def update(self, rollouts, advantages):
+        start = time.perf_counter()
         batches = self._build_micro_batches(rollouts, advantages)
         if not batches:
             return {"kl": 0.0}
 
         active_tokens = reduce_mean(
-            sum(batch.active.sum().item() for batch in batches), self.device
+            sum(batch.share * len(batch.targets) for batch in batches), self.device
         )
         self.model_engine.train()
+        with torch.no_grad():
+            for batch in batches:
+                batch.reference = self._hidden(self.reference, batch)
 
         for update_index in range(self.args.updates_per_step):
-            divergence_sum = 0.0
+            totals = torch.zeros(2, device=self.device)
             for batch_index, batch in enumerate(batches):
                 self.model_engine.set_gradient_accumulation_boundary(
                     batch_index == len(batches) - 1
                 )
-                with torch.no_grad():
-                    reference = self._distribution(self.reference, batch)
-                policy = self._distribution(self.model_engine, batch)
-                log_probs = policy.gather(-1, batch.reply_ids[..., None])[..., 0]
-                if update_index == 0:
-                    batch.old_log_probs = log_probs.detach()
-                    batch.entropy_weights = entropy_weights(
-                        policy.detach(), batch.credited
-                    )
-
-                divergence = (policy.exp() * (policy - reference)).sum(-1)
-                mean_divergence = (
-                    divergence.detach() * batch.active
-                ).sum() / batch.active.sum().clamp(min=1)
-                token_loss = (
-                    policy_loss(
-                        log_probs,
-                        batch.old_log_probs,
-                        batch.advantages,
-                        self.args.clip_range,
-                    )
-                    * batch.entropy_weights
-                    * (mean_divergence < 3 * self.args.target_kl)
-                    + divergence * mean_divergence / self.args.target_kl
-                )
-                loss = (token_loss * batch.active).sum() / active_tokens
-                if not loss.isfinite():
-                    raise RuntimeError(
-                        "RL loss became non-finite. Lower RL_LEARNING_RATE or switch PRECISION."
-                    )
+                loss, divergence = self._loss(batch)
+                loss = loss * batch.share / active_tokens
                 self.model_engine.backward(loss)
-                self.total_loss += loss.item()
-                divergence_sum += (divergence.detach() * batch.active).sum().item()
+                totals += torch.stack([loss.detach(), divergence * batch.share])
 
+            if not totals.isfinite().all():
+                raise RuntimeError(
+                    "RL loss became non-finite. Lower RL_LEARNING_RATE or switch PRECISION."
+                )
+            loss_sum, divergence_sum = totals.tolist()
+            self.total_loss += loss_sum
+            if update_index == 0 and not self.checked_engine:
+                self._check_engine(batches)
             divergence_mean = reduce_mean(divergence_sum, self.device) / active_tokens
             self._adjust_learning_rate(divergence_mean)
             self.model_engine.step()
 
-        return {"kl": divergence_mean}
+        return {
+            "kl": divergence_mean,
+            "update seconds": time.perf_counter() - start,
+        }
 
     def _shard(self, examples):
         return examples[max(self.local_rank, 0) :: self.world_size]
 
-    def evaluate(self, model, examples, seed):
-        samples = self.args.evaluation_samples
+    def evaluate(self, model, examples, seed, repeats=1):
+        samples = repeats * self.args.evaluation_samples
         rollouts = self.rollout(
             model,
             [example for example in self._shard(examples) for _ in range(samples)],
@@ -355,7 +474,7 @@ class RLHFTrainer(Trainer):
             scores=gather(rollouts.scores.view(-1, samples).mean(dim=1), self.device),
             finished=gather(rollouts.finished.float(), self.device).mean().item(),
             length=gather(
-                torch.tensor([float(len(reply)) for reply in rollouts.replies]),
+                torch.tensor([float(episode.sampled) for episode in rollouts.episodes]),
                 self.device,
             )
             .mean()
@@ -402,6 +521,9 @@ class RLHFTrainer(Trainer):
             print(
                 "Warning: the scorer barely notices when a reply belongs to a different prompt. That is expected for style or sentiment scorers, but a quality scorer should do much better, so check REWARD_TEMPLATE."
             )
+
+    def _prepare_policy(self, baseline):
+        return baseline
 
     def _check_baseline(self, baseline):
         if baseline.finished < 0.1:
@@ -465,7 +587,11 @@ class RLHFTrainer(Trainer):
                 name: reduce_mean(value, self.device) for name, value in details.items()
             },
         }
-        return {**metrics, **self.update(rollouts, advantages)}
+        return {
+            **metrics,
+            **self.update(rollouts, advantages),
+            "rollout seconds": rollouts.seconds,
+        }
 
     def _should_stop(self):
         control = SimpleNamespace(should_training_stop=False)
@@ -481,6 +607,7 @@ class RLHFTrainer(Trainer):
     def train(self):
         start_time = time.time()
         self._calibrate()
+        self._plan_memory()
         self._initialize_deepspeed(self.args.steps)
 
         baseline = self.evaluate(self.reference, self.selection_set, self.args.seed)
@@ -492,6 +619,7 @@ class RLHFTrainer(Trainer):
                 "reply tokens": baseline.length,
             },
         )
+        baseline = self._prepare_policy(baseline)
         self._check_baseline(baseline)
 
         best = SimpleNamespace(gain=0.0, weights=None)
@@ -513,7 +641,7 @@ class RLHFTrainer(Trainer):
                 },
             )
             if (
-                result.gain <= best.gain
+                result.gain <= best.gain + SMALLEST_GAIN
                 or candidate.finished < baseline.finished - 0.05
             ):
                 return False
@@ -553,30 +681,39 @@ class RLHFTrainer(Trainer):
         self.model_engine.module.load_state_dict(
             best.weights or self.reference.state_dict()
         )
-        accepted = best.weights is not None
-        if accepted and not stopped_early:
+        improved = best.weights is not None
+        if improved and not stopped_early:
             result = self.compare(
-                self.evaluate(
-                    self.model_engine.module, self.confirmation_set, self.args.seed + 1
-                ),
-                self.evaluate(
-                    self.reference, self.confirmation_set, self.args.seed + 1
-                ),
+                *[
+                    self.evaluate(
+                        model,
+                        self.confirmation_set,
+                        self.args.seed + 1,
+                        CONFIRMATION_REPEATS,
+                    )
+                    for model in (self.model_engine.module, self.reference)
+                ]
             )
-            accepted = result.confidence > 1.64
+            improved = result.confidence > 1.64
             self._report("Confirmation on unseen prompts", vars(result))
+            if not improved:
+                self.model_engine.module.load_state_dict(self.reference.state_dict())
 
         if self.is_world_process_zero():
             print(
                 f"{self.phase} {'paused' if stopped_early else 'finished'} after {(time.time() - start_time) / 60:.1f} minutes, "
                 + (
                     "keeping the best snapshot."
-                    if accepted
-                    else "no reliable improvement over the instruct model."
+                    if improved
+                    else (
+                        "no reliable improvement over the warmed-up model, keeping that one."
+                        if self.warmed_up
+                        else "no reliable improvement over the instruct model."
+                    )
                 )
             )
         return SimpleNamespace(
             training_loss=self.total_loss / max(1, self.global_step),
             completed=not stopped_early,
-            accepted=accepted,
+            accepted=improved or self.warmed_up,
         )

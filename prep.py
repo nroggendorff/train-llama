@@ -1,6 +1,7 @@
 import json
 import os
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 import torch
 import warnings
@@ -21,8 +22,10 @@ from transformers import (
 )
 import torch.distributed as dist
 
+from agent import Harness, choose_budget, write_prompt
 from config import Config
 from rlhf import split_template
+from sandbox import SandboxError, SandboxPool, build_image, image_folder
 from verifier import UnreadableDataset, Verifier, read_task
 from util import *
 
@@ -326,6 +329,17 @@ def generate_rlvr_examples(tokenizer):
                 break
             try:
                 task = read_task(row)
+                agent = None
+                if task["environment"]:
+                    request = task["turns"][-1]["content"]
+                    agent = {
+                        "environment": task["environment"],
+                        "budget": choose_budget(request, config.RL_MAX_COMMANDS),
+                        "replies": task["replies"],
+                    }
+                    task["turns"][-1]["content"] = write_prompt(
+                        request, agent["environment"], agent["budget"]
+                    )
                 conversation = [
                     *fold_system_turn(tokenizer, task["turns"]),
                     {"role": "assistant", "content": task["solution"]},
@@ -337,52 +351,159 @@ def generate_rlvr_examples(tokenizer):
                 skipped[f"{type(error).__name__}: {error}"] += 1
                 continue
 
-            if prompt in seen:
+            key = hash((prompt, json.dumps(agent)))
+            if key in seen:
                 skipped["duplicate prompt"] += 1
-            elif (
-                len(tokenizer(prompt)["input_ids"])
-                > config.MAX_LENGTH - config.RL_MAX_NEW_TOKENS
+            elif len(tokenizer(prompt)["input_ids"]) > config.MAX_LENGTH - (
+                config.RL_EPISODE_TOKENS if agent else config.RL_MAX_NEW_TOKENS
             ):
                 skipped["prompt too long"] += 1
             else:
                 if not seen:
                     print("Reading prompts and verifiers from", task["columns"])
-                seen.add(prompt)
+                seen.add(key)
                 yield {
                     "prompt": prompt,
                     "conversation": json.dumps(conversation),
                     "verifier": json.dumps(task["verifier"], default=str),
+                    "category": task["category"],
+                    "agent": json.dumps(agent),
+                    "demonstration": "[]",
                 }
     finally:
         if skipped:
             print("Skipped rows:", dict(skipped.most_common(5)))
 
 
-def drop_broken_verifiers(examples):
+def prepare_environments(environments):
+    environments = {
+        image_folder(environment): environment for environment in environments
+    }
+    ready = set()
+    for folder, environment in environments.items():
+        packages = environment["packages"] + environment["python_packages"]
+        print(
+            f"Preparing {environment['os']} ({', '.join(packages) or 'nothing added'}).."
+        )
+        try:
+            build_image(environment)
+            ready.add(folder)
+        except RuntimeError as error:
+            failure = error
+            print(f"{error}\nSkipping the tasks that need it.")
+    if not ready:
+        raise failure
+    return ready
+
+
+def check_agent_tasks(examples, tokenizer):
+    tasks, goals = [
+        [json.loads(example[column]) for example in examples]
+        for column in ("agent", "verifier")
+    ]
+    ready = prepare_environments([task["environment"] for task in tasks])
+    pool, verifier = SandboxPool(), Verifier(os.cpu_count())
+    harness = Harness(tokenizer, config.RL_OUTPUT_TOKENS)
+
+    def rehearse(task, goal):
+        if image_folder(task["environment"]) not in ready:
+            return None
+        untouched, sandbox = [pool.open(task["environment"]) for _ in range(2)]
+        try:
+            turns = harness.replay(sandbox, task["replies"], task["budget"])
+            return turns, [
+                (reply, verifier.submit(reply, goal, place))
+                for reply, place in (
+                    ("", untouched),
+                    (turns[-1]["content"] if turns else "", sandbox),
+                )
+            ]
+        except SandboxError as error:
+            verifier.last_error = str(error)
+            return None
+        finally:
+            untouched.close()
+            sandbox.close()
+
+    checked = []
+    with ThreadPoolExecutor(4 * os.cpu_count()) as threads:
+        for example, task, goal, rehearsal in zip(
+            examples,
+            tasks,
+            goals,
+            tqdm(
+                threads.map(rehearse, tasks, goals),
+                total=len(examples),
+                desc="Trying example solutions",
+            ),
+        ):
+            turns, attempts = rehearsal or ([], [])
+            passes_untouched, passes = [
+                verifier.judge(reply, goal, verdict) > 0 for reply, verdict in attempts
+            ] or (True, False)
+            checked.append(
+                None
+                if passes_untouched or (turns and not passes)
+                else {
+                    **example,
+                    "agent": json.dumps(
+                        {
+                            "environment": task["environment"],
+                            "budget": task["budget"],
+                        }
+                    ),
+                    "demonstration": json.dumps(turns),
+                }
+            )
+    return checked, verifier.last_error
+
+
+def check_verifiers(examples, _):
     verifier = Verifier(os.cpu_count())
-    kept = []
+    checked = []
     for start in tqdm(range(0, len(examples), 64), desc="Checking verifiers"):
         batch = examples[start : start + 64]
         tasks = [json.loads(example["verifier"]) for example in batch]
         solutions = [
             json.loads(example["conversation"])[-1]["content"] for example in batch
         ]
-        kept += [
-            example
+        checked += [
+            (
+                example
+                if empty_score == 0 and (solution_score > 0 or not solution)
+                else None
+            )
             for example, solution, empty_score, solution_score in zip(
                 batch,
                 solutions,
                 verifier.score([""] * len(batch), tasks),
                 verifier.score(solutions, tasks),
             )
-            if empty_score == 0 and (solution_score > 0 or not solution)
         ]
+    return checked, verifier.last_error
+
+
+def drop_broken_examples(examples, tokenizer):
+    checked, problems = [None] * len(examples), []
+    for is_agent, check in ((False, check_verifiers), (True, check_agent_tasks)):
+        indices = [
+            index
+            for index, example in enumerate(examples)
+            if (example["agent"] != "null") == is_agent
+        ]
+        if indices:
+            results, problem = check([examples[index] for index in indices], tokenizer)
+            problems.append(problem)
+            for index, result in zip(indices, results):
+                checked[index] = result
+
+    kept = [example for example in checked if example]
     if len(kept) < len(examples):
         print(
-            f"Dropped {len(examples) - len(kept)} rows whose verifier passes an empty reply or fails the row's own solution."
+            f"Dropped {len(examples) - len(kept)} rows whose verifier passes without any work, fails the row's own solution, or can't run."
         )
+        print(f"Last problem: {next(filter(None, problems), None)}")
     if len(kept) < MINIMUM_VERIFIABLE_PROMPTS:
-        print(f"Last verifier error: {verifier.last_error}")
         raise ValueError(
             f"Only {len(kept)} usable rows in {config.VERIFIER_DATASET}, RLVR needs at least {MINIMUM_VERIFIABLE_PROMPTS}."
         )
@@ -403,8 +524,11 @@ def prepare_rl():
         )
 
     print("Collecting prompts..")
-    wanted = 2 * config.RL_EVALUATION_PROMPTS + (
-        config.RL_STEPS * config.RL_PROMPTS_PER_STEP * max(1, torch.cuda.device_count())
+    wanted = 2 * config.RL_EVALUATION_PROMPTS + max(
+        config.RL_EVALUATION_PROMPTS,
+        config.RL_STEPS
+        * config.RL_PROMPTS_PER_STEP
+        * max(1, torch.cuda.device_count()),
     )
     examples = [
         example
@@ -416,7 +540,7 @@ def prepare_rl():
         )
     ]
     if config.RLVR_BOOL:
-        examples = drop_broken_verifiers(examples)
+        examples = drop_broken_examples(examples, tokenizer)
     elif len(examples) < 3 * config.RL_EVALUATION_PROMPTS:
         raise ValueError(
             f"Only {len(examples)} usable prompts in {config.INSTRUCT_DATASET}, RLHF needs at least {3 * config.RL_EVALUATION_PROMPTS}. "

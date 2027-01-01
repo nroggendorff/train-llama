@@ -7,7 +7,7 @@ A containerized pipeline for training and fine-tuning LLaMA models using DeepSpe
 This project provides a streamlined workflow for training LLaMA models with the following features:
 
 - Configurable model architecture and training parameters
-- Support for pre-training, instruction fine-tuning, RLHF against any scorer model, and RLVR on any dataset with verifiers
+- Support for pre-training, instruction fine-tuning, RLHF against any scorer model, and RLVR on any dataset with verifiers, including agent tasks in a real terminal
 - Distributed training using DeepSpeed
 - Automatic data preprocessing and tokenization
 - Hugging Face Hub integration for model hosting
@@ -108,7 +108,9 @@ These checks trust the scorer. A scorer with bad taste will still produce a mode
 
 ## RLVR
 
-Set `RLVR_DS` to a dataset with prompts and verifiers, and the pipeline gains a last phase that reinforces replies which pass. It runs after RLHF if `REWARD_MODEL` is also set, otherwise straight after instruction fine-tuning. In a Space the handoff is automatic. Anywhere else, run the phase with `RLVR=true`. The result is saved to `OUTPUT_REPO-<size>-rlvr`.
+The last phase reinforces replies that pass a check. By default it trains the model as a terminal agent on [open-thoughts/OpenThoughts-Agent-v1-RL](https://huggingface.co/datasets/open-thoughts/OpenThoughts-Agent-v1-RL). Set `RLVR_DS` to another dataset to train on that, or to `none` to skip the phase.
+
+It runs after RLHF if `REWARD_MODEL` is also set, otherwise straight after instruction fine-tuning. In a Space the handoff is automatic. Anywhere else, run the phase with `RLVR=true`. The result is saved to `OUTPUT_REPO-<size>-rlvr`.
 
 ### Dataset
 
@@ -130,6 +132,63 @@ def verify(reply, target):
 
 Benchmarks such as GSM8K, MATH, MMLU, ARC, HumanEval and MBPP work without changes, because the usual column names (`question`, `problem`, `answer`, `ground_truth`, `reward_model`, `test_list`, `choices` and so on) are recognized. The log shows which columns were used. Datasets without a checkable column, such as IFEval or Countdown, need a `verifier` column added. Training uses the `train` split if there is one, so a separate `test` split stays untouched. At least 48 usable rows are needed.
 
+### Agent tasks
+
+In an agent task the model works in a terminal where bash commands are its only tool, for reading and editing files as well, until it replies without a command. Then the verifier runs where the model left off. Two formats work.
+
+**Packed tasks**, the format of the default dataset and many other terminal datasets on the Hub. Each row has a `task_binary` column holding a compressed [Harbor](https://github.com/laude-institute/harbor) task folder:
+
+| File | Use |
+|---|---|
+| `instruction.md` | The prompt. |
+| `environment/Dockerfile` | The system, the packages and the working folder. Files it copies become the starting files. |
+| `tests/test.sh` | The verifier. It passes if it writes `1` to `/logs/verifier/reward.txt`. The model never sees it. |
+| `solution/solve.sh` | Optional. Used to check the verifier, and for the warm-up below. |
+
+Steps in the Dockerfile up to the first `COPY` or `ADD` are run once, and the result is shared by every task with the same steps. Later steps run for each task, without network access. Dockerfiles with several stages aren't supported, and neither are tests that download something.
+
+**Plain rows** with an `environment`, which are easier to write yourself:
+
+```json
+{
+  "prompt": "In notes.txt, replace every \"copper\" with \"silver\".",
+  "environment": {
+    "os": "ubuntu:24.04",
+    "packages": ["git", "jq", "python3"],
+    "python_packages": ["pytest"],
+    "files": [{"path": "notes.txt", "content": "copper river\n"}],
+    "setup": "git init -q"
+  },
+  "verifier": "#!/bin/bash\n[ \"$(cat notes.txt)\" = 'silver river' ]",
+  "solution": ["```bash\nsed -i 's/copper/silver/g' notes.txt\n```", "Done."],
+  "category": "editing"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `os` | Any image from a container registry, such as `debian:12` or `ghcr.io/owner/image:tag`. |
+| `packages`, `python_packages` | Installed beforehand with apt or apk, and with pip. |
+| `files`, `setup` | The starting state: files to write, then a bash script to run. Both are optional. |
+| `workdir` | Working folder, `/workspace` by default. If the image has files there, every attempt gets its own copy. |
+| `verifier` | A script that starts with `#!` and passes with exit code 0, Python tests, or the right answer for the final reply. |
+| `solution` | Optional: a bash script, or the replies that solve the task. |
+| `category` | Optional, helps to pick useful tasks (see [Speed](#speed)). |
+
+Every system is built once per run, before training starts. If one can't be built, its tasks are skipped with a warning.
+
+**What the model sees.** The prompt names the system, the installed packages and the number of commands allowed, which differs from task to task. Every result ends with the exit code and the commands left, like `[exit code 0, 4 commands left]`. The working folder and exported variables carry over between commands. Background programs don't.
+
+Use the same format when you deploy the model, and stop each reply as soon as its code block closes. [agent.py](./agent.py) has the exact text.
+
+**Limits.** Commands have no network access. They run as root in their own copy of the system, but system folders such as `/usr` and `/etc` can't be changed. Each one is stopped after 10 seconds, or if it uses over 2 GB of memory or 200 processes. This works in a normal container without extra privileges. Tools that read `/proc`, such as `ps`, and bash's `<(...)` need Linux 6.12 or newer. As with the other verifiers, it stops accidents rather than attacks.
+
+**Warm-up.** Small chat models usually can't solve any of these tasks, and then there is nothing to reinforce. If the starting model solves less than 10% of the held-out tasks, the phase first trains on the example solutions until it solves about 25%. That warmed-up model becomes the starting point, and it is what gets saved if RL doesn't improve on it.
+
+The default dataset has 728 small tasks on Ubuntu 24.04, such as finding files or joining two tables, each with a solution. About 30% are dropped because their own solution fails their test. Those tests expect files in the order of one particular disk, or need files the dataset doesn't include. These are real requests with strict checks: in a short test, a 135M model still solved only about 1% of them after the warm-up. For useful results, start from a larger chat model with `INSTRUCT_REPO`, or use easier tasks.
+
+### Reading answers
+
 A final answer is read from `Answer: ...`, `\boxed{...}`, `#### ...` or `<answer>...</answer>`, and otherwise from the last number or line. Prompts are used as they are, apart from adding missing answer choices or an example test, so ask for step-by-step work or a certain format there.
 
 ### What gets trained
@@ -139,13 +198,18 @@ Each step samples several replies per prompt and compares them with each other:
 | Reply | Outcome |
 |---|---|
 | Passes | Reward |
-| Fails, or is cut off | Punish |
+| Fails, is cut off, or runs out of commands | Punish |
 | Ends with `Answer: stuck` | Discard, or punish half as much as a wrong answer when most other attempts pass |
 | None passed, or all did | Skip the prompt |
 
-**Mistakes the model catches are left out.** If it writes "What if x?" and then "No, that wouldn't work because y", the first sentence earns no reward and the second one does. A catch is recognized by how a sentence opens ("no,", "wait", "actually", "that doesn't work" and similar), in English. Edit `TAKES_BACK` in [rlvr.py](./rlvr.py) for other wordings.
+**Mistakes the model catches are left out.** If it writes "What if x?" and then "No, that wouldn't work because y", the first sentence earns no reward and the second one does. A catch is recognized by how a sentence opens ("no,", "wait", "actually", "that doesn't work" and similar), in English. Edit `TAKES_BACK` in [rlvr.py](./rlvr.py) for other wordings. For agents the same goes for a command that failed before a later one worked.
 
-Everything else is weighted by token entropy, like in RLHF. The `RL_*` variables above apply here too, except that `RL_MAX_NEW_TOKENS` defaults to `512` to leave room for reasoning.
+Everything else is weighted by token entropy, like in RLHF. The `RL_*` variables above apply here too, except that `RL_MAX_NEW_TOKENS` defaults to `512` to leave room for reasoning. Agent tasks add two:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RL_MAX_COMMANDS` | `10` | Most commands per attempt. Every task gets between half of this and all of it. |
+| `RL_EPISODE_TOKENS` | `1024`, or half of `MAX_LENGTH` if that is less | Limit for a whole attempt after the prompt, command output included. `RL_MAX_NEW_TOKENS` still limits each reply. |
 
 **Giving up is allowed.** To offer it, mention `Answer: stuck` in your prompts. For a prompt that can't be solved, make `stuck` the right answer.
 
@@ -156,6 +220,18 @@ Everything else is weighted by token entropy, like in RLHF. The `RL_*` variables
 - Rows are dropped when their verifier passes an empty reply or fails the row's own solution.
 - The run stops with an explanation if the starting model solves none of the held-out prompts.
 - As in RLHF, the best snapshot has to beat the starting model on a second set of unseen prompts before it is saved.
+
+## Speed
+
+Both RL phases generate with [engine.py](./engine.py), which shares the model with the trainer. It uses PyTorch's own attention, so it doesn't need flash attention or a certain GPU.
+
+- Attempts at the same prompt share one pass over it, and a conversation keeps its cache while a command runs.
+- Finished attempts free their place right away, and commands and checks run on the CPU while the GPU works on other attempts.
+- Attempts of similar length are trained together, in batches of up to `BATCH_SIZE` x `MAX_LENGTH` tokens, so little of a batch is padding.
+- Gradient checkpointing is only used if training wouldn't fit in memory without it.
+- A prompt that every attempt solves, or none, teaches nothing. RLVR keeps track of pass rates and picks tasks where attempts are likely to differ.
+
+The progress bar shows `rollout seconds`, `update seconds` and `useful groups`. Sandboxes need CPU cores more than anything else.
 
 ## Requirements
 
@@ -187,4 +263,4 @@ Contributions are welcome! Please adhere to [CONTRIBUTING](./CONTRIBUTING.md).
 - Models are automatically pushed to Hugging Face Hub when running as a Space.
 - When `INPUT_TOKENIZER` is set, tokenizer creation is skipped on the first run, and only the required data is loaded.
 - Each run saves a small `training_state.json` alongside the model (recording the global step and whether training fully finished). On the next `RESUME=true` run, this lets the learning-rate schedule continue smoothly instead of re-warming-up from scratch every time the Space restarts.
-- The Space variables `RESUME` and `INST` are managed automatically once a run pushes a checkpoint: if a run is stopped early by the timeout, `RESUME` is flipped to `true` so the next restart continues the same phase; once a phase (pretraining or instruction fine-tuning) genuinely finishes all its steps, the pipeline advances on its own (pretraining hands off to instruction fine-tuning with `RESUME` reset to `false`; instruction fine-tuning hands off to RLHF when `REWARD_MODEL` is set, then to RLVR when `RLVR_DS` is set; the last phase pauses the Space when done).
+- The Space variables `RESUME` and `INST` are managed automatically once a run pushes a checkpoint: if a run is stopped early by the timeout, `RESUME` is flipped to `true` so the next restart continues the same phase; once a phase (pretraining or instruction fine-tuning) genuinely finishes all its steps, the pipeline advances on its own (pretraining hands off to instruction fine-tuning with `RESUME` reset to `false`; instruction fine-tuning hands off to RLHF when `REWARD_MODEL` is set, then to RLVR unless `RLVR_DS` is `none`; the last phase pauses the Space when done).

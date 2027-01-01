@@ -12,6 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import math_verify
 
+from harbor import read_packed_task
+from sandbox import SandboxError
+
 PROMPT_COLUMNS = (
     "prompt",
     "messages",
@@ -47,6 +50,8 @@ SOLUTION_COLUMNS = (
     "code",
 )
 CHOICE_COLUMNS = ("choices", "options")
+CATEGORY_COLUMNS = ("category", "level", "difficulty", "type", "subject", "data_source")
+LONGEST_CATEGORY = 60
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 GAVE_UP = "stuck"
@@ -389,6 +394,42 @@ def read_verifier(value, row, choices):
     return {"kind": "answer", "answers": [answer]}
 
 
+def read_environment(value):
+    value = decode_structure(value)
+    files, packed = value.get("files") or [], value.get("packed")
+    return {
+        "os": value["os"],
+        "packages": list(value.get("packages") or []),
+        "python_packages": list(value.get("python_packages") or []),
+        "build": value.get("build") or "",
+        "workdir": value.get("workdir") or ("" if packed else "/workspace"),
+        "files": [
+            {"path": file["path"], "content": file["content"]}
+            for file in (
+                [{"path": path, "content": text} for path, text in files.items()]
+                if isinstance(files, dict)
+                else files
+            )
+        ],
+        "setup": value.get("setup") or "",
+        "packed": packed,
+    }
+
+
+def read_replies(solution):
+    if isinstance(solution, str) and solution.strip():
+        return [f"```bash\n{solution.strip()}\n```", "Done."]
+    return list(solution or [])
+
+
+def read_category(row):
+    return "/".join(
+        str(row[name])
+        for name in CATEGORY_COLUMNS
+        if row.get(name) not in (None, "") and len(str(row[name])) <= LONGEST_CATEGORY
+    )
+
+
 def read_choices(row):
     column = find_column(row, CHOICE_COLUMNS)
     choices = decode_structure(row[column]) if column else []
@@ -421,6 +462,9 @@ def read_solution(row):
 
 
 def read_task(row):
+    is_packed = bool(row.get("task_binary"))
+    if is_packed:
+        row = read_packed_task(row["task_binary"])
     prompt_column = find_column(row, PROMPT_COLUMNS)
     verifier_column = find_column(row, VERIFIER_COLUMNS)
     if not prompt_column or not verifier_column:
@@ -435,7 +479,18 @@ def read_task(row):
     value = row[verifier_column]
     if labels and str(value) in labels:
         value = LETTERS[labels.index(str(value))]
-    verifier = read_verifier(value, row, choices)
+    environment = (
+        read_environment(row["environment"]) if row.get("environment") else None
+    )
+    if environment and isinstance(value, str) and value.startswith("#!"):
+        verifier = {"kind": "script", "script": value}
+    else:
+        verifier = read_verifier(value, row, choices)
+    if environment and verifier["kind"] == "tests":
+        verifier = {
+            "kind": "script",
+            "script": f"#!/usr/bin/env python3\nimport sys\n\nsys.path.append({environment['workdir']!r})\n{verifier['setup']}\n{verifier['tests']}",
+        }
 
     if verifier.get("choices") and not all(
         choice in turns[-1]["content"] for choice in choices
@@ -459,7 +514,10 @@ def read_task(row):
             read_solution(row) if verifier["kind"] in ("tests", "cases") else ""
         ),
         "verifier": verifier,
-        "columns": (prompt_column, verifier_column),
+        "environment": environment,
+        "replies": read_replies(row.get("solution")) if environment else [],
+        "category": read_category(row),
+        "columns": ("task_binary",) if is_packed else (prompt_column, verifier_column),
     }
 
 
@@ -499,31 +557,46 @@ class Verifier:
         self.pool = ThreadPoolExecutor(max(1, workers))
         self.last_error = None
 
-    def _job(self, reply, verifier):
-        return {
-            **verifier,
-            "reply": reply,
-            "code": "" if verifier["kind"] == "function" else extract_code(reply),
-        }
+    def submit(self, reply, verifier, sandbox=None):
+        if verifier["kind"] == "script":
+            return sandbox.verify(verifier["script"])
+        if verifier["kind"] != "answer":
+            return self.pool.submit(
+                run_isolated,
+                {
+                    **verifier,
+                    "reply": reply,
+                    "code": (
+                        "" if verifier["kind"] == "function" else extract_code(reply)
+                    ),
+                },
+            )
+
+    def judge(self, reply, verifier, verdict):
+        if verifier["kind"] == "answer":
+            score = float(
+                any(
+                    answers_match(reply, answer, verifier.get("choices"))
+                    for answer in verifier["answers"]
+                )
+            )
+        elif verifier["kind"] == "script":
+            try:
+                output, status = verdict.result()
+            except SandboxError as error:
+                output, status = str(error), 1
+            score = float(status == 0)
+            self.last_error = output.strip() or self.last_error
+        else:
+            score, error = verdict.result()
+            self.last_error = error or self.last_error
+        gave_up = simplify(marked_answer(reply) or "") == GAVE_UP
+        return math.nan if gave_up and score == 0 else score
 
     def score(self, replies, verifiers):
-        pending = {
-            index: self.pool.submit(run_isolated, self._job(reply, verifier))
-            for index, (reply, verifier) in enumerate(zip(replies, verifiers))
-            if verifier["kind"] != "answer"
-        }
-        scores = []
-        for index, (reply, verifier) in enumerate(zip(replies, verifiers)):
-            if index in pending:
-                score, error = pending[index].result()
-                self.last_error = error or self.last_error
-            else:
-                score = float(
-                    any(
-                        answers_match(reply, answer, verifier.get("choices"))
-                        for answer in verifier["answers"]
-                    )
-                )
-            gave_up = simplify(marked_answer(reply) or "") == GAVE_UP
-            scores.append(math.nan if gave_up and score == 0 else score)
-        return scores
+        return [
+            self.judge(reply, verifier, verdict)
+            for reply, verifier, verdict in zip(
+                replies, verifiers, list(map(self.submit, replies, verifiers))
+            )
+        ]

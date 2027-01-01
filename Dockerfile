@@ -5,8 +5,12 @@ ARG APP=/home/user/app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
     python3 python3-venv python3-pip python3-dev build-essential \
-    git curl wget ca-certificates \
+    git curl wget ca-certificates skopeo umoci \
     && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL -o /usr/local/bin/proot https://github.com/proot-me/proot/releases/download/v5.5.0/proot && \
+    echo "db185300a9daabbce86aca7632d8c7fdc4249f6f153171954013b70c5f491ec0  /usr/local/bin/proot" | sha256sum -c - && \
+    chmod 755 /usr/local/bin/proot
 
 RUN useradd -m -u 1000 user
 RUN mkdir -p ${APP} /.cache && chown -R user:user ${APP} /.cache/

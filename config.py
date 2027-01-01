@@ -83,7 +83,11 @@ class Config:
         if self.RLHF_BOOL and not self.REWARD_MODEL:
             raise ValueError("RLHF=true needs REWARD_MODEL set to a scorer model.")
 
-        self.VERIFIER_DATASET = os.environ.get("RLVR_DS", "")
+        self.VERIFIER_DATASET = os.environ.get(
+            "RLVR_DS", "open-thoughts/OpenThoughts-Agent-v1-RL"
+        )
+        if self.VERIFIER_DATASET.lower() == "none":
+            self.VERIFIER_DATASET = ""
         if self.RLVR_BOOL and not self.VERIFIER_DATASET:
             raise ValueError(
                 "RLVR=true needs RLVR_DS set to a dataset with prompts and verifiers."
@@ -96,6 +100,11 @@ class Config:
         self.RL_MAX_NEW_TOKENS = int(
             os.environ.get("RL_MAX_NEW_TOKENS", "512" if self.RLVR_BOOL else "256")
         )
+        self.RL_MAX_COMMANDS = int(os.environ.get("RL_MAX_COMMANDS", "10"))
+        self.RL_EPISODE_TOKENS = int(
+            os.environ.get("RL_EPISODE_TOKENS", min(1024, self.MAX_LENGTH // 2))
+        )
+        self.RL_OUTPUT_TOKENS = self.RL_EPISODE_TOKENS // 6
         self.RL_TARGET_KL = float(os.environ.get("RL_TARGET_KL", "0.1"))
         self.RL_EVALUATION_PROMPTS = 128
 
@@ -383,5 +392,9 @@ class Config:
             patience=5,
             evaluation_prompts=self.RL_EVALUATION_PROMPTS,
             evaluation_samples=1,
+            parallel_episodes=256,
+            episode_tokens=self.RL_EPISODE_TOKENS,
+            output_tokens=self.RL_OUTPUT_TOKENS,
+            warm_up_learning_rate=1e-4,
             seed=self.SEED,
         )

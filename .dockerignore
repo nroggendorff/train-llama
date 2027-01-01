@@ -7,3 +7,5 @@ LICENSE
 
 Dockerfile
 .dockerignore
+
+environments/

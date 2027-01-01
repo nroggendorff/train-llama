@@ -11,6 +11,7 @@ import torch.distributed as dist
 from trainer import Trainer
 from rlhf import RLHFTrainer
 from rlvr import RLVRTrainer
+from sandbox import SandboxPool
 from scorer import load_scorer
 from verifier import Verifier
 from config import Config
@@ -38,6 +39,11 @@ def load_prepared_model(path, local_rank):
         model_kwargs["dtype"] = torch.bfloat16
     elif config.FP16:
         model_kwargs["dtype"] = torch.float16
+
+    if config.RL_BOOL:
+        return AutoModelForCausalLM.from_pretrained(
+            path, attn_implementation="sdpa", **model_kwargs
+        )
 
     try:
         return AutoModelForCausalLM.from_pretrained(
@@ -113,6 +119,11 @@ def train_model(args, model, tokenizer, dataset):
     if config.RLVR_BOOL:
         trainer = RLVRTrainer(
             verifier=Verifier(os.cpu_count() // int(os.environ["WORLD_SIZE"])),
+            sandboxes=(
+                SandboxPool()
+                if any(task != "null" for task in dataset["agent"])
+                else None
+            ),
             **shared_arguments,
         )
     elif config.RLHF_BOOL:

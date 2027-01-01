@@ -27,4 +27,8 @@ if __name__ == "__main__":
         record["stage"] in ("pretrain", "instruct") and "loss" in record
         for record in log["records"]
     )
+    assert any(
+        record["stage"] == "rlhf" and record.get("kl", 0) > 0
+        for record in log["records"]
+    )
     print("smoke test passed")

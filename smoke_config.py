@@ -16,9 +16,9 @@ class SmokeConfig(Config):
     epochs: float = 1.0
     batch_size: int = 2
     dataloader_workers: int = 1
-    rl_steps: int = 2
-    rl_prompts_per_step: int = 2
-    rl_rollouts: int = 2
+    rl_steps: int = 4
+    rl_prompts_per_step: int = 4
+    rl_rollouts: int = 8
     rlhf_max_new_tokens: int = 64
     rlvr_max_new_tokens: int = 32
     rl_max_commands: int = 2

@@ -11,7 +11,7 @@ RUN curl -fsSL -o /usr/local/bin/proot https://github.com/proot-me/proot/release
 
 RUN pip install --no-cache-dir --break-system-packages \
     transformers==4.57.6 tokenizers datasets==3.1.0 safetensors==0.4.5 sentencepiece==0.2.0 \
-    deepspeed==0.17.5 math-verify==0.9.0 tqdm
+    deepspeed==0.20.4 math-verify==0.9.0 tqdm
 
 ENV OMP_NUM_THREADS=1 \
     TOKENIZERS_PARALLELISM=false \

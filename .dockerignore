@@ -9,4 +9,6 @@ README.md
 __pycache__/
 data/
 output/
+smoke_data/
+smoke_output/
 environments/

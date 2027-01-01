@@ -3,4 +3,6 @@ __pycache__/
 .venv/
 data/
 output/
+smoke_data/
+smoke_output/
 environments/

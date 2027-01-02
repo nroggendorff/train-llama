@@ -36,7 +36,7 @@ def curriculum(config):
         "instruct": Stage(
             "instruct",
             InstructTrainer,
-            config.learning_rate,
+            config.instruct_learning_rate,
             config.warmup_steps,
             config.weight_decay,
             config.gradient_accumulation_steps,

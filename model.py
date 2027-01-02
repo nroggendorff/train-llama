@@ -327,7 +327,9 @@ def load_scorer(config, device):
         "output_loading_info": True,
     }
 
-    if architecture.endswith(("ForCausalLM", "LMHeadModel")):
+    if architecture.endswith(
+        ("ForCausalLM", "LMHeadModel", "ForConditionalGeneration")
+    ):
         model, loading_info = AutoModelForCausalLM.from_pretrained(name, **options)
         scorer_class, extra = JudgeScorer, {}
     elif "AutoModel" in (getattr(model_config, "auto_map", None) or {}):

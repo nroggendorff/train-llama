@@ -5,16 +5,16 @@ import re
 from collections import deque
 
 import torch
-from torch.nn.functional import cross_entropy
-from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 
 from agent import AgentEpisode, Harness
-from rlhf import RLHFTrainer, gather, reduce_mean
+from rlhf import RLHFTrainer, gather
 from sandbox import SandboxPool
+from supervised import reduce_max, reduce_mean
 from verifier import Verifier
 
 GIVE_UP_VALUE = 0.5
+CONFIRMATION_SAMPLES = 1024
 MOST_VISITS = 6
 GROUP_MEMORY, STEP_MEMORY = 0.9, 0.99
 SENTENCE_ENDS = (".", "!", "?", "\u3002", "\uff01", "\uff1f")
@@ -131,7 +131,11 @@ class RLVRTrainer(RLHFTrainer):
 
     def _evaluation_sizes(self):
         prompts = min(self.config.rl_evaluation_prompts, len(self.dataset) // 6)
-        return prompts, max(1, 256 // prompts)
+        return (
+            prompts,
+            max(1, self.config.rlvr_selection_samples // prompts),
+            max(1, CONFIRMATION_SAMPLES // prompts),
+        )
 
     def _load_scorer(self):
         return None
@@ -142,7 +146,9 @@ class RLVRTrainer(RLHFTrainer):
     def _solved_examples(self):
         return [
             (
-                self.tokenizer(example["prompt"])["input_ids"],
+                self.tokenizer(example["prompt"], add_special_tokens=False)[
+                    "input_ids"
+                ],
                 json.loads(example["demonstration"]),
             )
             for example in self._shard(
@@ -156,27 +162,9 @@ class RLVRTrainer(RLHFTrainer):
 
     def _imitation_loss(self, episodes):
         batch = self._collate(episodes)
-        hidden = self._hidden(self.model_engine.module, batch)
-        return torch.stack(
-            [
-                checkpoint(
-                    lambda hidden, targets: cross_entropy(
-                        self.model_engine.module.get_output_embeddings()(
-                            hidden
-                        ).float(),
-                        targets,
-                        reduction="sum",
-                    ),
-                    *piece,
-                    use_reentrant=False,
-                    preserve_rng_state=False,
-                )
-                for piece in zip(
-                    hidden.split(self.loss_tokens),
-                    batch.targets.split(self.loss_tokens),
-                )
-            ]
-        ).sum()
+        return self._cross_entropy(
+            self._hidden(self.model_engine.module, batch), batch.targets
+        )
 
     def _prepare_policy(self, baseline):
         if self.global_step or baseline.scores.mean() >= self.config.imitation_below:
@@ -185,7 +173,7 @@ class RLVRTrainer(RLHFTrainer):
             self.harness.record(prompt, turns, self.ending_ids)
             for prompt, turns in self._solved_examples()
         ]
-        if reduce_mean(len(episodes), self.device) < 1:
+        if reduce_max(not episodes, self.device) > 0:
             return baseline
 
         source = random.Random(self.config.seed)
@@ -226,9 +214,15 @@ class RLVRTrainer(RLHFTrainer):
                 self.model_engine.step()
                 progress.set_postfix_str(f"loss: {total.item():.3f}")
                 progress.update(1)
-                if step % self.config.imitation_check_every == 0:
+                if (
+                    step % self.config.imitation_check_every == 0
+                    or step == self.config.imitation_steps
+                ):
                     baseline = self.evaluate(
-                        self.model_engine.module, self.selection_set, self.config.seed
+                        self.model_engine.module,
+                        self.selection_set,
+                        self.config.seed,
+                        self.selection_samples,
                     )
                     solved = baseline.scores.mean().item()
                     self._report(f"Warm-up step {step}", {"solved": solved})

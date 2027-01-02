@@ -9,12 +9,16 @@ from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 
 from dataset import split_template
-from engine import ATTENTION, Engine, Episode
+from engine import ATTENTION, Engine, Episode, check_supported, usable_memory
 from model import load_scorer
-from supervised import SupervisedTrainer, format_metrics
+from supervised import (
+    LOSS_BYTES,
+    SupervisedTrainer,
+    format_metrics,
+    reduce_max,
+    reduce_mean,
+)
 
-LOSS_BYTES = 1 << 30
-BYTES_PER_LOGIT = 24
 OPTIMIZER_BYTES = 16
 PASS_OVERHEAD_TOKENS = 1024
 LARGEST_MISMATCH = 0.3
@@ -74,18 +78,6 @@ def split_batches(lengths, most_tokens):
     return batches
 
 
-def reduce_mean(value, device):
-    tensor = torch.tensor(float(value), device=device)
-    dist.all_reduce(tensor)
-    return tensor.item() / dist.get_world_size()
-
-
-def reduce_max(value, device):
-    tensor = torch.tensor(float(value), device=device)
-    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
-    return tensor.item()
-
-
 def gather(tensor, device):
     pieces = [None] * dist.get_world_size()
     dist.all_gather_object(pieces, tensor.cpu())
@@ -95,8 +87,11 @@ def gather(tensor, device):
 class RLHFTrainer(SupervisedTrainer):
     def __init__(self, config, stage, model, tokenizer, dataset):
         super().__init__(config, stage, model, tokenizer, dataset)
+        check_supported(model)
         self.max_new_tokens = config.rlhf_max_new_tokens
-        self.evaluation_prompts, self.evaluation_samples = self._evaluation_sizes()
+        self.evaluation_prompts, self.selection_samples, self.confirmation_samples = (
+            self._evaluation_sizes()
+        )
         self.scorer = self._load_scorer()
         self.reference = (
             copy.deepcopy(self.model).to(self.device).eval().requires_grad_(False)
@@ -112,11 +107,6 @@ class RLHFTrainer(SupervisedTrainer):
             self.device, config.rl_temperature, config.rl_parallel_episodes
         )
         self.checked_engine = False
-        self.loss_tokens = max(
-            64,
-            LOSS_BYTES
-            // (BYTES_PER_LOGIT * self.model.config.get_text_config().vocab_size),
-        )
 
         self.ending_ids = find_stop_ids(
             self.tokenizer, json.loads(self.dataset[0]["conversation"])
@@ -131,7 +121,11 @@ class RLHFTrainer(SupervisedTrainer):
         self.training_indices = range(held_out, len(self.dataset))
 
     def _evaluation_sizes(self):
-        return self.config.rl_evaluation_prompts, self.config.rl_evaluation_samples
+        return (
+            self.config.rl_evaluation_prompts,
+            self.config.rl_evaluation_samples,
+            CONFIRMATION_REPEATS * self.config.rl_evaluation_samples,
+        )
 
     def _load_scorer(self):
         return load_scorer(self.config, self.device)
@@ -154,7 +148,7 @@ class RLHFTrainer(SupervisedTrainer):
 
     def _plan_memory(self):
         fits = True
-        self.model.gradient_checkpointing_disable()
+        self.model.activation_checkpointing_disable()
         if self.device.type == "cuda":
             self.model.to(self.device).train()
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -168,12 +162,11 @@ class RLHFTrainer(SupervisedTrainer):
                     ),
                     use_cache=False,
                 ).last_hidden_state.float().mean().backward()
-                fits = (
+                fits = 0.9 * usable_memory(self.device) > (
                     torch.cuda.max_memory_allocated(self.device)
                     + OPTIMIZER_BYTES
                     * sum(weight.numel() for weight in self.model.parameters())
                     + 2 * LOSS_BYTES
-                    < 0.9 * torch.cuda.get_device_properties(self.device).total_memory
                 )
             except torch.cuda.OutOfMemoryError:
                 fits = False
@@ -210,7 +203,7 @@ class RLHFTrainer(SupervisedTrainer):
     def rollout(self, model, examples, seed):
         start = time.perf_counter()
         prompts = {
-            text: self.tokenizer(text)["input_ids"]
+            text: self.tokenizer(text, add_special_tokens=False)["input_ids"]
             for text in {example["prompt"] for example in examples}
         }
         episodes = [
@@ -415,6 +408,7 @@ class RLHFTrainer(SupervisedTrainer):
                 )
             loss_sum, divergence_sum = totals.tolist()
             self.total_loss += loss_sum
+            self.loss_count += 1
             if update_index == 0 and not self.checked_engine:
                 self._check_engine(batches)
             divergence_mean = reduce_mean(divergence_sum, self.device) / active_tokens
@@ -429,8 +423,7 @@ class RLHFTrainer(SupervisedTrainer):
     def _shard(self, examples):
         return examples[self.rank :: self.world_size]
 
-    def evaluate(self, model, examples, seed, repeats=1):
-        samples = repeats * self.evaluation_samples
+    def evaluate(self, model, examples, seed, samples):
         rollouts = self.rollout(
             model,
             [example for example in self._shard(examples) for _ in range(samples)],
@@ -567,7 +560,9 @@ class RLHFTrainer(SupervisedTrainer):
         self._plan_memory()
         self._initialize_deepspeed(self.config.rl_steps)
 
-        baseline = self.evaluate(self.reference, self.selection_set, self.config.seed)
+        baseline = self.evaluate(
+            self.reference, self.selection_set, self.config.seed, self.selection_samples
+        )
         self._report(
             "Starting model",
             {
@@ -584,7 +579,10 @@ class RLHFTrainer(SupervisedTrainer):
 
         def consider_snapshot():
             candidate = self.evaluate(
-                self.model_engine.module, self.selection_set, self.config.seed
+                self.model_engine.module,
+                self.selection_set,
+                self.config.seed,
+                self.selection_samples,
             )
             result = self.compare(candidate, baseline)
             self._report(
@@ -639,7 +637,7 @@ class RLHFTrainer(SupervisedTrainer):
                         model,
                         self.confirmation_set,
                         self.config.seed + 1,
-                        CONFIRMATION_REPEATS,
+                        self.confirmation_samples,
                     )
                     for model in (self.model_engine.module, self.reference)
                 ]
@@ -663,6 +661,6 @@ class RLHFTrainer(SupervisedTrainer):
                 )
             )
         return SimpleNamespace(
-            training_loss=self.total_loss / max(1, self.global_step),
+            training_loss=self.total_loss / max(1, self.loss_count),
             accepted=improved or self.warmed_up,
         )

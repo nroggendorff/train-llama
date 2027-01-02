@@ -179,10 +179,14 @@ def rlhf_examples(config, tokenizer):
         except Exception:
             continue
 
-        reply_length = len(tokenizer(conversation[-1]["content"])["input_ids"])
+        reply_length = len(
+            tokenizer(conversation[-1]["content"], add_special_tokens=False)[
+                "input_ids"
+            ]
+        )
         if (
             0 < reply_length < config.rlhf_max_new_tokens
-            and len(tokenizer(prompt)["input_ids"])
+            and len(tokenizer(prompt, add_special_tokens=False)["input_ids"])
             <= config.max_length - config.rlhf_max_new_tokens
         ):
             yield {"prompt": prompt, "conversation": json.dumps(conversation)}
@@ -271,7 +275,9 @@ def rlvr_examples(config, tokenizer):
             key = hash((prompt, json.dumps(agent)))
             if key in seen:
                 skipped["duplicate prompt"] += 1
-            elif len(tokenizer(prompt)["input_ids"]) > config.max_length - (
+            elif len(
+                tokenizer(prompt, add_special_tokens=False)["input_ids"]
+            ) > config.max_length - (
                 config.rl_episode_tokens if agent else config.rlvr_max_new_tokens
             ):
                 skipped["prompt too long"] += 1

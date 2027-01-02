@@ -17,7 +17,7 @@ class Config:
 
     pretrain_dataset_id: str = "nroggendorff/picorpus"
     instruct_dataset_id: str = "nroggendorff/openhermes"
-    rlvr_dataset: str = "open-thoughts/OpenThoughts-Agent-v1-RL"
+    rlvr_dataset: str = "nroggendorff/5-6-max-4000-tasks"
     pretrain_document_limit: int = 1_000_000_000
     instruct_document_limit: int = 1_000_000_000
     shuffle_buffer: int = 10000
@@ -46,6 +46,7 @@ class Config:
 
     epochs: float = 3.0
     learning_rate: float = 3e-4
+    instruct_learning_rate: float = 2e-5
     warmup_steps: int = 0
     weight_decay: float = 1e-2
     batch_size: int = 4
@@ -80,6 +81,7 @@ class Config:
     rl_patience: int = 5
     rl_evaluation_prompts: int = 128
     rl_evaluation_samples: int = 1
+    rlvr_selection_samples: int = 256
     rl_parallel_episodes: int = 256
     rl_least_finished: float = 0.1
     rlvr_solved_floor: float = 0.0

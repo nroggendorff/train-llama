@@ -14,6 +14,7 @@ LENGTH_STEP = 64
 PREFILL_TOKENS = 16384
 MEMORY_SHARE = 0.6
 LONGEST_HOLD = 4
+ATTENTION_LAYERS = {"full_attention", "sliding_attention"}
 
 
 def shared_key_attention(
@@ -41,6 +42,24 @@ def shared_key_attention(
 
 
 ALL_ATTENTION_FUNCTIONS[ATTENTION] = shared_key_attention
+
+
+def check_supported(model):
+    unsupported = (
+        set(getattr(model.config.get_text_config(), "layer_types", None) or ())
+        - ATTENTION_LAYERS
+    )
+    if unsupported:
+        raise ValueError(
+            f"{type(model).__name__} has {', '.join(sorted(unsupported))} layers, but engine.py only caches attention keys and values, so it can't generate with this model. It still works as a scorer (reward_model_id in config.py); RL needs a starting model with attention layers only."
+        )
+
+
+def usable_memory(device):
+    return (
+        torch.cuda.get_per_process_memory_fraction(device)
+        * torch.cuda.mem_get_info(device)[1]
+    )
 
 
 class Episode:
@@ -99,7 +118,7 @@ class RowCache:
     def get_seq_length(self, _=0):
         return 0
 
-    def update(self, keys, values, layer, _=None):
+    def update(self, keys, values, layer, **_):
         self.keys[layer][self.rows, :, self.columns] = keys.transpose(1, 2)
         self.values[layer][self.rows, :, self.columns] = values.transpose(1, 2)
         if self.fresh:
@@ -126,12 +145,11 @@ def general_decoder(base):
             input_ids=tokens[:, None],
             position_ids=columns[:, None],
             attention_mask=mask,
-            past_key_values=RowCache(
+            cache=RowCache(
                 *[[stored[:count, :, :length] for stored in half] for half in storage],
                 torch.arange(count, device=tokens.device)[:, None],
                 columns[:, None],
             ),
-            cache_position=columns[:1],
             use_cache=True,
         ).last_hidden_state[:, 0]
 
@@ -246,11 +264,11 @@ class Engine:
 
     def _free(self):
         if self.device.type == "cuda":
-            return (
+            return min(
                 torch.cuda.mem_get_info(self.device)[0]
-                + torch.cuda.memory_reserved(self.device)
-                - torch.cuda.memory_allocated(self.device)
-            )
+                + torch.cuda.memory_reserved(self.device),
+                usable_memory(self.device),
+            ) - torch.cuda.memory_allocated(self.device)
         return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 
     def _allocate(self, model, count, width):
@@ -334,14 +352,13 @@ class Engine:
                         torch.arange(length, device=self.device) <= columns[:, :, None]
                     )[:, None]
                 ),
-                past_key_values=SelectedRowCache(
+                cache=SelectedRowCache(
                     *storage,
                     torch.tensor(chunk, device=self.device)[:, None],
                     columns,
                     fresh=fresh,
                     length=length,
                 ),
-                cache_position=columns[0],
                 use_cache=True,
             )
             for index, tokens in zip(chunk, fed):

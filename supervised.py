@@ -6,14 +6,29 @@ from types import SimpleNamespace
 import deepspeed
 import torch
 import torch.distributed as dist
+from torch.nn.functional import cross_entropy
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
+from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader, DistributedSampler
 from tqdm.auto import tqdm
 
 from config import DTYPE
 
-NO_DECAY = ("bias", "LayerNorm.weight", "layer_norm.weight")
+LOSS_BYTES = 1 << 30
+BYTES_PER_LOGIT = 24
+
+
+def reduce_mean(value, device):
+    tensor = torch.tensor(float(value), device=device)
+    dist.all_reduce(tensor)
+    return tensor.item() / dist.get_world_size()
+
+
+def reduce_max(value, device):
+    tensor = torch.tensor(float(value), device=device)
+    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+    return tensor.item()
 
 
 def deepspeed_config(config, stage):
@@ -43,8 +58,7 @@ def deepspeed_config(config, stage):
                     "initial_scale_power": 16,
                     "hysteresis": 2,
                     "min_loss_scale": 1,
-                },
-                "communication_data_type": "fp16",
+                }
             }
         ),
         "gradient_clipping": config.gradient_clip,
@@ -82,12 +96,16 @@ def collate(tokenizer, max_length, labels, examples):
         max_length=max_length,
         padding="longest",
         pad_to_multiple_of=8,
+        padding_side="right",
+        add_special_tokens=False,
         return_tensors="pt",
     )
     return {
         "input_ids": batch["input_ids"],
         "attention_mask": batch["attention_mask"],
-        "labels": labels(batch["input_ids"]),
+        "labels": labels(batch["input_ids"]).masked_fill(
+            batch["attention_mask"] == 0, -100
+        ),
     }
 
 
@@ -119,8 +137,14 @@ class SupervisedTrainer:
             else torch.device("cpu")
         )
         self.gradient_checkpointing = True
+        self.loss_tokens = max(
+            64,
+            LOSS_BYTES
+            // (BYTES_PER_LOGIT * self.model.config.get_text_config().vocab_size),
+        )
         self.global_step = 0
         self.total_loss = 0.0
+        self.loss_count = 0
         self.consecutive_nan_steps = 0
         self.records = []
         self.model_engine = None
@@ -167,9 +191,8 @@ class SupervisedTrainer:
                 {
                     "params": [
                         parameter
-                        for name, parameter in self.model.named_parameters()
-                        if any(part in name for part in NO_DECAY) == exempt
-                        and parameter.requires_grad
+                        for parameter in self.model.parameters()
+                        if (parameter.ndim < 2) == exempt and parameter.requires_grad
                     ],
                     "weight_decay": 0.0 if exempt else self.stage.weight_decay,
                 }
@@ -212,8 +235,8 @@ class SupervisedTrainer:
 
     def _initialize_deepspeed(self, training_steps):
         if self.gradient_checkpointing:
-            self.model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={"use_reentrant": False}
+            self.model.activation_checkpointing_enable(
+                activation_checkpointing_kwargs={"use_reentrant": False}
             )
         self.optimizer = self._create_optimizer()
         self.scheduler = self._create_scheduler(training_steps)
@@ -231,12 +254,41 @@ class SupervisedTrainer:
                 f"effective batch size {self.config.batch_size * self.world_size * self.stage.gradient_accumulation_steps}"
             )
 
+    def _cross_entropy(self, hidden, targets):
+        return torch.stack(
+            [
+                checkpoint(
+                    lambda hidden, targets: cross_entropy(
+                        self.model_engine.module.get_output_embeddings()(
+                            hidden
+                        ).float(),
+                        targets,
+                        reduction="sum",
+                    ),
+                    *piece,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+                for piece in zip(
+                    hidden.split(self.loss_tokens), targets.split(self.loss_tokens)
+                )
+            ]
+        ).sum()
+
     def training_step(self, batch):
         self.model_engine.train()
-        loss = self.model_engine(
-            **{key: value.to(self.model_engine.device) for key, value in batch.items()}
-        ).loss
-        loss_value = loss.item()
+        batch = {key: value.to(self.device) for key, value in batch.items()}
+        targets = batch["labels"][:, 1:]
+        labeled = targets != -100
+        loss = self._cross_entropy(
+            self.model_engine.module.base_model(
+                input_ids=batch["input_ids"],
+                attention_mask=batch["attention_mask"],
+                use_cache=False,
+            ).last_hidden_state[:, :-1][labeled],
+            targets[labeled],
+        ) / labeled.sum().clamp(min=1)
+        loss_value = reduce_mean(loss.detach(), self.device)
 
         if not math.isfinite(loss_value):
             self.consecutive_nan_steps += 1
@@ -255,6 +307,7 @@ class SupervisedTrainer:
         self.consecutive_nan_steps = 0
         self.model_engine.backward(loss)
         self.total_loss += loss_value
+        self.loss_count += 1
         return loss_value
 
     def train(self):
@@ -289,15 +342,16 @@ class SupervisedTrainer:
                 mininterval=1.0,
                 disable=not self.is_world_process_zero(),
             ) as progress:
-                for step, batch in enumerate(loader):
+                for batch in loader:
                     loss = self.training_step(batch)
-                    if loss is not None:
-                        log_loss += loss
-                        log_steps += 1
-
-                    if (step + 1) % accumulation:
+                    if loss is None:
                         continue
+                    log_loss += loss
+                    log_steps += 1
+                    boundary = self.model_engine.is_gradient_accumulation_boundary()
                     self.model_engine.step()
+                    if not boundary:
+                        continue
                     self.global_step += 1
 
                     if (
@@ -336,7 +390,7 @@ class SupervisedTrainer:
                 )
             epoch += 1
 
-        training_loss = self.total_loss / max(1, self.global_step)
+        training_loss = self.total_loss / max(1, self.loss_count)
         if self.is_world_process_zero():
             print(
                 f"{self.stage.name} finished in {(time.time() - start_time) / 60:.2f} minutes, "

@@ -1,4 +1,5 @@
 import gc
+import os
 import uuid
 import warnings
 from datetime import timedelta
@@ -11,6 +12,8 @@ from config import Config
 from dataset import load
 from trainer import Trainer
 
+WINDOWS_MEMORY_FRACTION = 0.85
+
 
 def work(config, datasets, tokenizer):
     torch.backends.cudnn.benchmark = True
@@ -18,6 +21,8 @@ def work(config, datasets, tokenizer):
     torch.backends.cudnn.allow_tf32 = True
     if torch.cuda.is_available():
         torch.cuda.set_device(dist.get_node_local_rank())
+        if os.path.exists("/dev/dxg"):
+            torch.cuda.set_per_process_memory_fraction(WINDOWS_MEMORY_FRACTION)
     dist.init_process_group(
         backend="nccl" if torch.cuda.is_available() else "gloo",
         timeout=timedelta(seconds=7200),

@@ -16,7 +16,7 @@ class Config:
     max_retries: int = 5
 
     pretrain_dataset_id: str = "nroggendorff/picorpus"
-    instruct_dataset_id: str = "nroggendorff/elephant"
+    instruct_dataset_id: str = "nroggendorff/openhermes"
     rlvr_dataset: str = "open-thoughts/OpenThoughts-Agent-v1-RL"
     pretrain_document_limit: int = 1_000_000_000
     instruct_document_limit: int = 1_000_000_000

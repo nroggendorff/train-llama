@@ -12,3 +12,4 @@ output/
 smoke_data/
 smoke_output/
 environments/
+models/
